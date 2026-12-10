@@ -41,6 +41,40 @@ function toMarkdownLink(text, path) {
   return '[' + escapeMarkdownText(text == null ? path : text) + '](' + encodePath(path) + ')';
 }
 
+/* 行内代码：定界符长度大于内容里最长的反引号串；首尾是反引号时补空格（CommonMark 规则） */
+function codeSpan(text) {
+  const body = String(text == null ? '' : text);
+  const runs = body.match(/`+/g) || [];
+  const fence = '`'.repeat(Math.max(1, ...runs.map(r => r.length)) + (runs.length ? 1 : 0));
+  const pad = /^`|`$/.test(body) ? ' ' : '';
+  return fence + pad + body + pad + fence;
+}
+
+/* 文本节点上的格式标记：code -> italic -> bold，首尾空白留在标记外，避免 Markdown 不识别 */
+function wrapTextNode(node) {
+  const raw = String(node.text == null ? '' : node.text);
+  if (!node.bold && !node.italic && !node.code) return raw;
+  const m = raw.match(/^(\s*)([\s\S]*?)(\s*)$/);
+  const lead = m[1];
+  const core = m[2];
+  const trail = m[3];
+  if (!core.trim()) return raw;
+  let s = core;
+  if (node.code) s = codeSpan(s);
+  if (node.italic) s = '*' + s + '*';
+  if (node.bold) s = '**' + s + '**';
+  return lead + s + trail;
+}
+
+/* ima 的列表不是 ul/ol 容器，而是带 indent/listStyleType 的段落 */
+function isListParagraph(node) {
+  return !!node && node.type === 'p' && Number(node.indent) > 0 && !!node.listStyleType;
+}
+
+function isOrderedStyle(style) {
+  return /^(decimal|lowerAlpha|upperAlpha|lowerRoman|upperRoman)$/i.test(String(style || ''));
+}
+
 /* 单条引用 -> md 片段
    opts.resolve(docId) -> { title, path } | null
    opts.missing: 'wikilink'（默认，悬空链可点开新建）| 'text' | 'skip' */
@@ -71,10 +105,16 @@ function inlineText(node) {
   return '';
 }
 
-function renderInline(nodes, opts, out, links) {
+function degrade(state, node) {
+  if (!state || !Array.isArray(state.degraded)) return;
+  const text = inlineText(node);
+  state.degraded.push({ type: String((node && node.type) || 'unknown'), text: text });
+}
+
+function renderInline(nodes, opts, out, links, state) {
   for (const node of nodes || []) {
     if (!node || typeof node !== 'object') continue;
-    if (typeof node.text === 'string') { out.push(node.text); continue; }
+    if (typeof node.text === 'string') { out.push(wrapTextNode(node)); continue; }
     switch (node.type) {
       case 'inline_link': {
         const md = renderLink(node, opts);
@@ -88,17 +128,45 @@ function renderInline(nodes, opts, out, links) {
       case 'img':
         out.push('![' + (node.title || '') + '](' + (node.url || '') + ')');
         break;
-      default:
-        renderInline(node.children, opts, out, links);
+      /* 未知行内节点：降级纯文本并记账，绝不让整篇丢内容 */
+      default: {
+        degrade(state, node);
+        out.push(inlineText(node));
+      }
     }
   }
   return out;
 }
 
-function renderBlock(node, opts, depth, links) {
+function listMarker(node, state) {
+  const indent = Math.max(0, Number(node.indent || 1) - 1);
+  const pad = '  '.repeat(indent);
+  if (!isOrderedStyle(node.listStyleType)) return pad + '- ';
+  const key = String(node.listGroup || ('solo@' + indent));
+  const counters = (state && state.listCounters) || new Map();
+  let n;
+  if (node.listStart != null && Number(node.listStart) > 0) {
+    n = Number(node.listStart);
+  } else {
+    n = (counters.get(key) || 0) + 1;
+  }
+  counters.set(key, n);
+  if (state) state.listCounters = counters;
+  return pad + n + '. ';
+}
+
+function codeBlockText(node) {
+  if (typeof node.value === 'string') return node.value;
+  if (Array.isArray(node.children) && node.children.length) {
+    return node.children.map((c) => inlineText(c)).join('\n');
+  }
+  return inlineText(node);
+}
+
+function renderBlock(node, opts, depth, links, state) {
   const d = depth || 0;
   const kids = (list) => (Array.isArray(list) ? list : []);
-  const inline = (n) => renderInline(kids(n.children), opts, [], links).join('');
+  const inline = (n) => renderInline(kids(n.children), opts, [], links, state).join('');
 
   switch (node.type) {
     case 'h1': case 'h2': case 'h3': case 'h4': case 'h5': case 'h6': {
@@ -106,16 +174,22 @@ function renderBlock(node, opts, depth, links) {
       return '#'.repeat(level) + ' ' + inline(node) + '\n\n';
     }
     case 'p':
+      /* 列表项: ima 用 p + indent/listStyleType 表达，缩进层级 = indent - 1 */
+      if (isListParagraph(node)) {
+        const body = inline(node).replace(/\s+$/, '');
+        const marker = listMarker(node, state);
+        return (body ? marker + body : marker.trimEnd()) + '\n';
+      }
       return inline(node) + '\n\n';
     case 'blockquote': {
-      const body = kids(node.children).map((c) => renderBlock(c, opts, d, links)).join('');
+      const body = kids(node.children).map((c) => renderBlock(c, opts, d, links, state)).join('');
       return body.replace(/^/gm, '> ');
     }
     case 'ul': case 'ol': {
       const items = kids(node.children).map((c, i) => {
         const marker = node.type === 'ol' ? (i + 1) + '. ' : '- ';
         const body = kids(c.children)
-          .map((x) => (x.type === 'p' ? inline(x) : renderBlock(x, opts, d + 1, links).trim()))
+          .map((x) => (x.type === 'p' ? inline(x) : renderBlock(x, opts, d + 1, links, state).trim()))
           .join('');
         return '  '.repeat(d) + marker + body + '\n';
       });
@@ -123,7 +197,7 @@ function renderBlock(node, opts, depth, links) {
     }
     case 'code_block': case 'code': {
       const lang = node.language || '';
-      return '```' + lang + '\n' + (node.value || inlineText(node)) + '\n```\n\n';
+      return '```' + lang + '\n' + codeBlockText(node) + '\n```\n\n';
     }
     case 'hr':
       return '---\n\n';
@@ -133,16 +207,16 @@ function renderBlock(node, opts, depth, links) {
       return md;
     }
     default: {
-      if (Array.isArray(node.children)) {
-        return node.children.map((c) => renderBlock(c, opts, d, links)).join('');
-      }
-      return node.text ? node.text + '\n\n' : '';
+      /* 未知块级节点：降级纯文本并记账，绝不让整篇丢内容 */
+      degrade(state, node);
+      const text = inlineText(node);
+      return text ? text + '\n\n' : '';
     }
   }
 }
 
 /* fmt2 文档 -> markdown
-   opts 同 renderLink；返回 { markdown, links, unresolved } */
+   opts 同 renderLink；返回 { markdown, links, unresolved, degraded } */
 function renderFmt2Doc(content, opts) {
   let doc;
   if (typeof content === 'string') {
@@ -155,9 +229,19 @@ function renderFmt2Doc(content, opts) {
 
   const o = opts || {};
   const links = [];
-  const markdown = doc.map((n) => renderBlock(n, o, 0, links)).join('').replace(/\n{3,}/g, '\n\n').trim() + '\n';
+  const state = { degraded: [], listCounters: new Map() };
+  const parts = [];
+  let prevList = false;
+  for (const n of doc) {
+    const list = isListParagraph(n) || (n && (n.type === 'ul' || n.type === 'ol'));
+    const md = renderBlock(n, o, 0, links, state);
+    if (prevList && !list && md.trim()) parts.push('\n');
+    parts.push(md);
+    prevList = list;
+  }
+  const markdown = parts.join('').replace(/\n{3,}/g, '\n\n').trim() + '\n';
   const unresolved = links.filter((x) => !(typeof o.resolve === 'function' && o.resolve(x.docId)));
-  return { markdown: markdown, links: links, unresolved: unresolved };
+  return { markdown: markdown, links: links, unresolved: unresolved, degraded: state.degraded };
 }
 
 function extractInlineLinks(content) {
