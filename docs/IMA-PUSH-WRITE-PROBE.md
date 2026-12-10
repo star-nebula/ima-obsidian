@@ -125,3 +125,7 @@ Cookie: <登录态>
 - `docs/evidence/writeback_fmt2.json`：官方接口写入后读回（普通链接）。
 - `docs/evidence/t2a_*_fmt2.json`：本轮三种 markdown 写法读回的 fmt2。
 - 前端 bundle（app.js + 57 个 chunk）已在结论落地后删除，回收 5.00 MB；探针目录整体回收后再报一次总量。
+
+## 6. 补充复核（2026-12-10 20:30）
+
+用户分享页 DOM 出现 `slate-inline_link`，一度疑似推翻本结论。复核结果：分享页那篇是客户端「插入 → 笔记」建的 `7536747638426313`（更新时间 19:05），不是 import_doc 写的 `7536757151126738`（19:42 写入，`create_time == modify_time`，读回仍是 `a`）。三篇 import 笔记读回与证据文件逐字节一致，服务端未回写。详见 `docs/IMA-SHARE-PAGE-CHECK.md`。**本文件结论不变。**
