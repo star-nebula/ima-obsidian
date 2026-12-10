@@ -1,4 +1,4 @@
-﻿# 登录链路可行性验证（单 3A · B-2 路线）
+# 登录链路可行性验证（单 3A · B-2 路线）
 
 问题：程序不依靠已运行的 ima 客户端，能不能自己拿到一个有效会话（能通过 `get_doc_sig` 返回非 41）？
 
@@ -45,7 +45,7 @@
 | 项 | 值 | 来源 |
 | --- | --- | --- |
 | access token | `token_valid_time = 7200` 秒（2 小时） | 登录响应 |
-| refresh token | `refresh_token_valid_time = 31536000` 秒（365 天） | 登录响应 |
+| refresh token | 登录响应字段 `refresh_token_valid_time = 31536000`（365 天），但本机会话文件实测剩余约 30 天；`refresh` 接口不回该字段。**按较保守的 30 天计**（2026-12-10 22:20 更正） | 登录响应 + `status` 实测 |
 | 续期方式 | `POST /cgi-bin/auth_login/refresh`，body `{user_id, refresh_token, token_type}` → 新 token 与新的有效期 | `LoginServiceProxy.refresh()` |
 | 前端做法 | 到期前按 `tokenExpiredTime` 主动 refresh；refresh 也失败才重新扫码 | `checkLoginStatus()` |
 | 落盘位置（客户端） | `localStorage['ima-universal-local-storage-AccountInfo']` | `LocalStorageService` |
