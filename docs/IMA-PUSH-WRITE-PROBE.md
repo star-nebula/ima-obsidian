@@ -121,7 +121,7 @@ Cookie: <登录态>
 
 ## 5. 证据文件
 
-- `probe/a2_fmt2.json`、`a2_fmt1.json`、`a2_fmt0.json`：客户端「插入笔记」样本的三种读取格式。
-- `probe/writeback_fmt2.json`：官方接口写入后读回（普通链接）。
-- `probe/t2a_*_fmt2.json`：本轮三种 markdown 写法读回的 fmt2。
-- 前端 bundle（app.js + 57 个 chunk）已在结论落地后删除，回收 5.00 MB。
+- `docs/evidence/a2_fmt2.json`、`a2_fmt1.json`、`a2_fmt0.json`：客户端「插入笔记」样本的三种读取格式。
+- `docs/evidence/writeback_fmt2.json`：官方接口写入后读回（普通链接）。
+- `docs/evidence/t2a_*_fmt2.json`：本轮三种 markdown 写法读回的 fmt2。
+- 前端 bundle（app.js + 57 个 chunk）已在结论落地后删除，回收 5.00 MB；探针目录整体回收后再报一次总量。
