@@ -1,0 +1,42 @@
+﻿{
+  "probed_at": "2026-12-10T14:08:00Z",
+  "auth": {
+    "method": "wechat qr login (program side)",
+    "session_headers": ["x-ima-cookie", "x-ima-bkn", "from_browser_ima: 1"],
+    "token_valid_time_sec": 7200,
+    "refresh_valid_time_sec": 2591851
+  },
+  "get_doc_sig": {
+    "request": {"docid": "7536747403565698"},
+    "response": {"code": 0, "msg": "ok", "upload_sig": "KqBZAe4o0j4Nnfp48fofxe"}
+  },
+  "get_note_link_jump": {
+    "request": {"target_docid": "7536747403565698"},
+    "response": {"code": 0, "is_deleted": false, "jump_url": "chrome://note?docid=7536747403565698", "msg": "ok"}
+  },
+  "get_doc": [
+    {"docid": "7536786351870779", "source": "import_doc new", "response": {"code": 100006, "msg": "GetDoc doc is delete"}},
+    {"docid": "7536747403565698", "source": "user note B", "response": {"code": 100006, "msg": "GetDoc doc is delete"}},
+    {"docid": "7472967327962936", "source": "user note Loop Engineering", "response": {"code": 100006, "msg": "GetDoc doc is delete"}},
+    {"docid": "7530497869625438", "source": "user note memory template", "response": {"code": 100006, "msg": "GetDoc doc is delete"}},
+    {"docid": "1", "source": "placeholder", "response": {"code": 100001, "msg": "get doc_info docid is unvalid"}}
+  ],
+  "set_doc": [
+    {"docid_kind": "user note id", "response": {"code": 100001, "msg": "set doc_info docid is unvalid"}},
+    {"docid_kind": "import_doc new id", "response": {"code": 100001, "msg": "set doc_info docid is unvalid"}},
+    {"docid_kind": "local-uuid", "response": {"code": 100001, "msg": "set doc_info docid is unvalid"}},
+    {"docid_kind": "empty", "response": {"code": 100001, "msg": "set doc_info docid is unvalid"}}
+  ],
+  "add_doc": {
+    "doc_info_recognized": true,
+    "doc_content_shapes_tried": ["array", "{content:[],content_format:2}", "{content:'json',content_format:2}", "raw string", "{content_format:2}", "{doc:[...]}", "{raw:...}"],
+    "response": {"code": 100001, "msg": "doc_content is nil"}
+  },
+  "client_evidence": {
+    "file": "get-doc-use-case-mobile-BoF2OiN1.js",
+    "snippet": "async setDoc(e){ return O(await g(this.messenger.post({action:T.SetDoc, data:e, from:this.agentId, to:'proxy'}), this.timeout)) }",
+    "meaning": "doc save is delegated to host proxy, webview never POSTs /cgi-bin/notebook/logic/set_doc directly"
+  },
+  "notes_modified": [],
+  "notes_created": [{"id": "7536786351870779", "title": "IMA双链测试-3B靶子"}]
+}
