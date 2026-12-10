@@ -1,0 +1,643 @@
+{
+  "probed_at": "2026-12-10T13:02:20.020Z",
+  "write_paths": [
+    {
+      "label": "import fmt0",
+      "path": "/openapi/note/v1/import_doc",
+      "body": {
+        "content": "x",
+        "content_format": 0
+      },
+      "response": {
+        "code": 210001,
+        "msg": "ImportDoc just support markdown",
+        "data": {},
+        "request_id": "6856ef4c4637d78b8d4afe66b8023bfb"
+      },
+      "note": null
+    },
+    {
+      "label": "import fmt2",
+      "path": "/openapi/note/v1/import_doc",
+      "body": {
+        "content": "[]",
+        "content_format": 2
+      },
+      "response": {
+        "code": 210001,
+        "msg": "ImportDoc just support markdown",
+        "data": {},
+        "request_id": "9d2983aa3c69d759af68627c0229d778"
+      },
+      "note": null
+    },
+    {
+      "label": "import extra fields",
+      "path": "/openapi/note/v1/import_doc",
+      "body": {
+        "content": "[IMA双链测试-目标笔记B](https://ima.qq.com/note/7536747403565698)",
+        "content_format": 1,
+        "references": [
+          {
+            "doc_id": "7536747403565698",
+            "media_type": 11
+          }
+        ],
+        "inline_links": [
+          {
+            "docId": "7536747403565698",
+            "mediaType": 11,
+            "title": "IMA双链测试-目标笔记B"
+          }
+        ],
+        "doc_ids": [
+          "7536747403565698"
+        ],
+        "note_refs": [
+          "7536747403565698"
+        ]
+      },
+      "response": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "note_id": "7536776000308258"
+        },
+        "request_id": "cbb80b26a8fb52eed67d8f660e9286f7"
+      },
+      "note": null
+    },
+    {
+      "label": "readback extra fields",
+      "noteId": "7536776000308258",
+      "content": [
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "text": "IMA双链测试-目标笔记B"
+                }
+              ],
+              "type": "a",
+              "url": "https://ima.qq.com/note/7536747403565698",
+              "id": "j4uJog"
+            }
+          ],
+          "type": "p",
+          "id": "yrrtoL"
+        }
+      ]
+    },
+    {
+      "label": "import slate span",
+      "path": "/openapi/note/v1/import_doc",
+      "body": {
+        "content": "<span class=\"slate-inline_link\" data-slate-inline=\"true\" data-doc-id=\"7536747403565698\">IMA双链测试-目标笔记B</span>",
+        "content_format": 1
+      },
+      "response": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "note_id": "7536776008717308"
+        },
+        "request_id": "abe242b82aad9f9a214fc20eb2d1323d"
+      },
+      "note": null
+    },
+    {
+      "label": "readback slate span",
+      "noteId": "7536776008717308",
+      "content": [
+        {
+          "children": [
+            {
+              "text": "IMA双链测试-目标笔记B"
+            }
+          ],
+          "type": "p",
+          "id": "CL2S0Y"
+        }
+      ]
+    },
+    {
+      "label": "append fmt2",
+      "path": "/openapi/note/v1/append_doc",
+      "body": {
+        "note_id": "7536775278889403",
+        "content": "[]",
+        "content_format": 2
+      },
+      "response": {
+        "code": 210001,
+        "msg": "AppendNote just support markdown",
+        "data": {},
+        "request_id": "bab4da54fcc930dc1584976875e5bd29"
+      },
+      "note": null
+    }
+  ],
+  "update_note_payload_scan": [
+    {
+      "name": "blocks",
+      "resp": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "note_id": "7536748003352155",
+          "results": [
+            {
+              "block_id": "HAtaqZ",
+              "success": true,
+              "error_code": 0,
+              "error_msg": ""
+            }
+          ],
+          "user_request_id": "p-1796907533636"
+        },
+        "request_id": "3b4eb5b2079cc7312348cab3249ffa58"
+      },
+      "after": [
+        {
+          "children": [
+            {
+              "text": "动作三探针"
+            }
+          ],
+          "type": "p",
+          "id": "HAtaqZ"
+        },
+        {
+          "children": [
+            {
+              "text": "第二段"
+            }
+          ],
+          "type": "p",
+          "id": "IzNtM5"
+        },
+        {
+          "children": [
+            {
+              "text": "payload 测试锚点"
+            }
+          ],
+          "type": "p",
+          "id": "2rOiB3"
+        }
+      ]
+    },
+    {
+      "name": "node",
+      "resp": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "note_id": "7536748003352155",
+          "results": [
+            {
+              "block_id": "HAtaqZ",
+              "success": true,
+              "error_code": 0,
+              "error_msg": ""
+            }
+          ],
+          "user_request_id": "p-1796907536743"
+        },
+        "request_id": "487d8bf43e779211fdf21babe371f10a"
+      },
+      "after": [
+        {
+          "children": [
+            {
+              "text": "动作三探针"
+            }
+          ],
+          "type": "p",
+          "id": "HAtaqZ"
+        },
+        {
+          "children": [
+            {
+              "text": "第二段"
+            }
+          ],
+          "type": "p",
+          "id": "IzNtM5"
+        },
+        {
+          "children": [
+            {
+              "text": "payload 测试锚点"
+            }
+          ],
+          "type": "p",
+          "id": "2rOiB3"
+        }
+      ]
+    },
+    {
+      "name": "nodes",
+      "resp": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "note_id": "7536748003352155",
+          "results": [
+            {
+              "block_id": "HAtaqZ",
+              "success": true,
+              "error_code": 0,
+              "error_msg": ""
+            }
+          ],
+          "user_request_id": "p-1796907539845"
+        },
+        "request_id": "f23265d21e25edbe14b625bd2b646a6d"
+      },
+      "after": [
+        {
+          "children": [
+            {
+              "text": "动作三探针"
+            }
+          ],
+          "type": "p",
+          "id": "HAtaqZ"
+        },
+        {
+          "children": [
+            {
+              "text": "第二段"
+            }
+          ],
+          "type": "p",
+          "id": "IzNtM5"
+        },
+        {
+          "children": [
+            {
+              "text": "payload 测试锚点"
+            }
+          ],
+          "type": "p",
+          "id": "2rOiB3"
+        }
+      ]
+    },
+    {
+      "name": "content_blocks",
+      "resp": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "note_id": "7536748003352155",
+          "results": [
+            {
+              "block_id": "HAtaqZ",
+              "success": true,
+              "error_code": 0,
+              "error_msg": ""
+            }
+          ],
+          "user_request_id": "p-1796907542923"
+        },
+        "request_id": "ab7b311e42945ed31503363169bde53e"
+      },
+      "after": [
+        {
+          "children": [
+            {
+              "text": "动作三探针"
+            }
+          ],
+          "type": "p",
+          "id": "HAtaqZ"
+        },
+        {
+          "children": [
+            {
+              "text": "第二段"
+            }
+          ],
+          "type": "p",
+          "id": "IzNtM5"
+        },
+        {
+          "children": [
+            {
+              "text": "payload 测试锚点"
+            }
+          ],
+          "type": "p",
+          "id": "2rOiB3"
+        }
+      ]
+    },
+    {
+      "name": "block_list",
+      "resp": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "note_id": "7536748003352155",
+          "results": [
+            {
+              "block_id": "HAtaqZ",
+              "success": true,
+              "error_code": 0,
+              "error_msg": ""
+            }
+          ],
+          "user_request_id": "p-1796907546027"
+        },
+        "request_id": "8622550c81e4eb86e85a02ab273b9ef5"
+      },
+      "after": [
+        {
+          "children": [
+            {
+              "text": "动作三探针"
+            }
+          ],
+          "type": "p",
+          "id": "HAtaqZ"
+        },
+        {
+          "children": [
+            {
+              "text": "第二段"
+            }
+          ],
+          "type": "p",
+          "id": "IzNtM5"
+        },
+        {
+          "children": [
+            {
+              "text": "payload 测试锚点"
+            }
+          ],
+          "type": "p",
+          "id": "2rOiB3"
+        }
+      ]
+    },
+    {
+      "name": "insert_blocks",
+      "resp": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "note_id": "7536748003352155",
+          "results": [
+            {
+              "block_id": "HAtaqZ",
+              "success": true,
+              "error_code": 0,
+              "error_msg": ""
+            }
+          ],
+          "user_request_id": "p-1796907549092"
+        },
+        "request_id": "fb4898ac4e31b43d37e88382bea23623"
+      },
+      "after": [
+        {
+          "children": [
+            {
+              "text": "动作三探针"
+            }
+          ],
+          "type": "p",
+          "id": "HAtaqZ"
+        },
+        {
+          "children": [
+            {
+              "text": "第二段"
+            }
+          ],
+          "type": "p",
+          "id": "IzNtM5"
+        },
+        {
+          "children": [
+            {
+              "text": "payload 测试锚点"
+            }
+          ],
+          "type": "p",
+          "id": "2rOiB3"
+        }
+      ]
+    },
+    {
+      "name": "new_blocks",
+      "resp": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "note_id": "7536748003352155",
+          "results": [
+            {
+              "block_id": "HAtaqZ",
+              "success": true,
+              "error_code": 0,
+              "error_msg": ""
+            }
+          ],
+          "user_request_id": "p-1796907552161"
+        },
+        "request_id": "5871a8ceaae39751f459f459b7bbba32"
+      },
+      "after": [
+        {
+          "children": [
+            {
+              "text": "动作三探针"
+            }
+          ],
+          "type": "p",
+          "id": "HAtaqZ"
+        },
+        {
+          "children": [
+            {
+              "text": "第二段"
+            }
+          ],
+          "type": "p",
+          "id": "IzNtM5"
+        },
+        {
+          "children": [
+            {
+              "text": "payload 测试锚点"
+            }
+          ],
+          "type": "p",
+          "id": "2rOiB3"
+        }
+      ]
+    },
+    {
+      "name": "block_data",
+      "resp": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "note_id": "7536748003352155",
+          "results": [
+            {
+              "block_id": "HAtaqZ",
+              "success": true,
+              "error_code": 0,
+              "error_msg": ""
+            }
+          ],
+          "user_request_id": "p-1796907555320"
+        },
+        "request_id": "34558fef98b3ba0d489f69bc176a5224"
+      },
+      "after": [
+        {
+          "children": [
+            {
+              "text": "动作三探针"
+            }
+          ],
+          "type": "p",
+          "id": "HAtaqZ"
+        },
+        {
+          "children": [
+            {
+              "text": "第二段"
+            }
+          ],
+          "type": "p",
+          "id": "IzNtM5"
+        },
+        {
+          "children": [
+            {
+              "text": "payload 测试锚点"
+            }
+          ],
+          "type": "p",
+          "id": "2rOiB3"
+        }
+      ]
+    }
+  ],
+  "update_note_actions": [
+    {
+      "action": 1,
+      "victim": "第二段",
+      "before": "\"动作三探针第二段payload 测试锚点\"",
+      "resp": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "note_id": "7536748003352155",
+          "results": [
+            {
+              "block_id": "IzNtM5",
+              "success": true,
+              "error_code": 0,
+              "error_msg": ""
+            }
+          ],
+          "user_request_id": "p-1796907574650"
+        },
+        "request_id": "68521dd84e4019c9867ab8d24d30aa11"
+      },
+      "after": "\"动作三探针payload 测试锚点\""
+    },
+    {
+      "action": 3,
+      "victim": "动作三探针",
+      "before": "\"动作三探针payload 测试锚点\"",
+      "resp": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "note_id": "7536748003352155",
+          "results": [
+            {
+              "block_id": "HAtaqZ",
+              "success": true,
+              "error_code": 0,
+              "error_msg": ""
+            }
+          ],
+          "user_request_id": "p-1796907578935"
+        },
+        "request_id": "8f3fd41061a783e2aed83734ff5f3bfa"
+      },
+      "after": "\"动作三探针payload 测试锚点\""
+    }
+  ],
+  "add_knowledge": [
+    {
+      "label": "add_knowledge media_type 11",
+      "path": "/openapi/wiki/v1/add_knowledge",
+      "body": {
+        "media_type": 11,
+        "note_info": {
+          "content_id": "7536747403565698"
+        },
+        "title": "IMA双链测试-目标笔记B",
+        "knowledge_base_id": "ima_kb_s1IQ0Fce"
+      },
+      "response": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "media_id": "note_cls1_c3cca99d90534b9a14ccd5f3f55606f8_75367474035656987536776180663271"
+        },
+        "request_id": "f8ddec7d01b0b85065a48e992512bbc4"
+      }
+    },
+    {
+      "label": "get_knowledge_list",
+      "path": "/openapi/wiki/v1/get_knowledge_list",
+      "body": {
+        "cursor": "",
+        "limit": 20,
+        "knowledge_base_id": "ima_kb_s1IQ0Fce"
+      },
+      "response": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "knowledge_list": [
+            {
+              "media_id": "note_cls1_c3cca99d90534b9a14ccd5f3f55606f8_75367474035656987536776180663271",
+              "title": "IMA双链测试-目标笔记B",
+              "parent_folder_id": "ima_kb_s1IQ0Fce",
+              "tags": [],
+              "media_type": 11
+            }
+          ],
+          "is_end": true,
+          "next_cursor": "CAE=",
+          "current_path": [
+            {
+              "folder_id": "ima_kb_s1IQ0Fce",
+              "name": "3B 官方接口探针库",
+              "file_number": "0",
+              "folder_number": "0",
+              "parent_folder_id": "",
+              "is_top": false
+            }
+          ],
+          "searched_tags": []
+        },
+        "request_id": "673ff517fd6228dc7973b1ab32de251f"
+      }
+    }
+  ]
+}
