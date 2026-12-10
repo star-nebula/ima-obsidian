@@ -1,0 +1,52 @@
+{
+  "captured_at": "2026-12-10T13:23:26.745Z",
+  "login_endpoint": "POST https://ima.qq.com/cgi-bin/auth_login/login",
+  "login_request_shape": {
+    "account_type": 2,
+    "code": "<wx_code:32字符，已用掉>",
+    "auth_appid": "wx0d63f5de059f1d52",
+    "client_info": {
+      "guid": "<程序生成>",
+      "platform": 4,
+      "qimei36": ""
+    }
+  },
+  "login_response_redacted": {
+    "code": 0,
+    "msg": "ok",
+    "user_id": "<已脱敏>",
+    "token": "<redacted>",
+    "refresh_token": "<redacted>",
+    "id_type": "2",
+    "token_type": 14,
+    "token_valid_time": "7200",
+    "refresh_token_valid_time": "31536000",
+    "is_newer": false
+  },
+  "session_headers": [
+    "x-ima-cookie: <cookie 串，键见 session_cookie_keys>",
+    "x-ima-bkn: <bkn(IMA-TOKEN)>  // 5381 累加: t += (t<<5) + charCode，最后 & 2147483647",
+    "from_browser_ima: 1"
+  ],
+  "calls": {
+    "get_doc_sig": {
+      "status": 200,
+      "body": "{\"code\":0,\"msg\":\"ok\",\"upload_sig\":\"KqBZAe4o0j4Nnfp48fofxe\"}"
+    },
+    "get_doc": {
+      "status": 200,
+      "body": "{\"code\":100001, \"msg\":\"get doc_info docid is unvalid\"}"
+    }
+  },
+  "session_cookie_keys": [
+    "<PLATFORM 键>=H5",
+    "CLIENT-TYPE=3",
+    "WEB-VERSION=999.999.999",
+    "IMA-GUID",
+    "IMA-UID",
+    "IMA-TOKEN",
+    "IMA-REFRESH-TOKEN",
+    "UID-TYPE",
+    "TOKEN-TYPE"
+  ]
+}
