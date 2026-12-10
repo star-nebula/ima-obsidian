@@ -90,7 +90,26 @@
 - 真实 ima 笔记只读验证：测试笔记 `7536747638426313` → fmt2 → `[[IMA双链测试-目标笔记B]]`，`unresolved=0`，临时目录已删。
 - 冲突/相同两条走 `pullNoteFile`：不同内容返回 `conflict` 且文件字节不变；相同返回 `same` 不重写。
 
-## 已知保真缺口（不阻塞本单）
+## fmt2 保真（列表 / 粗体 / 斜体 / 行内代码）
 
-- 当前 `note-link.js` 覆盖 `h1..h6 / p / blockquote / ul / ol / code / hr / inline_link / a / img`；ima fmt2 的列表是 `p + indent/listGroup/listStyleType`，粗体是 text 节点上的 `bold:true`，这两类暂未还原成 Markdown 列表/加粗。属于「格式保真」而非「双链正确性」，另单处理。
+实测节点形态（真实笔记 `7473368915793398` 的 fmt2 抽样）：
+
+- 列表 = `p` + `indent`（1 起）+ `listStyleType`（`disc` / `decimal`）+ 可选 `listGroup` / `listStart`；
+- 粗体 = text 节点 `bold:true`，行内代码 = text 节点 `code:true`，斜体按客户端同族字段取 `italic:true`；
+- 代码块 = `code_block` 包 `code_line`，逐行在子节点里。
+
+改动集中在 `note-link.js` 渲染层（`main.js`、推送分支未动）：
+
+| 位置 | 函数 / 行号 | 作用 |
+| --- | --- | --- |
+| `note-link.js` | `codeSpan` `45` / `wrapTextNode` `54` | 行内代码定界符与粗体/斜体包裹，首尾空白留在标记外 |
+| `note-link.js` | `isListParagraph` `70` / `listMarker` `141` | 识别 `p+indent` 列表，产出 `-` / `n.` 标记与两层缩进 |
+| `note-link.js` | `degrade` `108` | 未知节点降级纯文本并记账 |
+| `note-link.js` | `renderInline` `114` / `renderBlock` `166` / `renderFmt2Doc` `220` | 接入状态机（列表计数、degraded）、代码块逐行还原 |
+
+`renderFmt2Doc` 返回值新增 `degraded: [{type, text}]`，与 `unresolved` 同一形态；`note-pull.js` 暂未消费（本单不动拉取链路）。
+
+**单测**：43 条全绿（原 31 + 本单 12）。覆盖用例名：18 无序列表、19 有序续号、20 嵌套两层、21 粗体、22 斜体、23 行内代码、24 格式叠加、25 列表项内粗体+双链、26 空列表项、27 未知节点降级、28 双链逐字节回归、29 代码块逐行。
+
+**尚未覆盖的 fmt2 节点类型**（实测样本未出现，按节点名推测，等样本再补）：表格、任务清单/checkbox、删除线与下划线、高亮/文字颜色、公式、附件/视频/音频、@提及、引用块内的复杂嵌套。未知类型当前一律降级纯文本并进 `degraded`，不会报错也不会丢正文。
 
