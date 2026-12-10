@@ -92,3 +92,51 @@ async setDoc(e){ return O(await g(this.messenger.post({action:T.SetDoc, data:e, 
 1. **不要继续在 `notebook/logic` 上试写入**，已穷举到数据层边界，再试是浪费。
 2. 若要继续找写入通道，只剩两条：① 抓桌面客户端保存时的真实请求；② 在浏览器里打开 `ima.qq.com/note/<id>`，用已登录页面观察保存请求。
 3. 若两条都拿不到，推送侧只能降级为「普通链接 + 显式提示」，或由用户在客户端粘贴。这是产品决策，需要用户拍。
+
+> 2026-12-10 22:12 复核（qr5 后）：结论不变，见文末「6. 复核」。失败原因不是扫码未确认——会话一直有效，`get_doc_sig` 返回 `code:0`。
+
+## 6. 复核（2026-12-10 22:12，qr4 会话仍在有效期内）
+
+起因：总幕僚怀疑上一轮失败是「扫码后没在窗口里点确认」。复核结果否定这个猜测。
+
+### 6.1 鉴权没有失效
+
+| 调用 | 返回 |
+| --- | --- |
+| `get_doc_sig {"docid":"7536747403565698"}` | `code:0 ok`，`upload_sig` 与 21:58 那次逐字节相同 |
+| `get_note_link_jump {"target_docid":"7536747403565698"}` | `code:0`，`is_deleted:false` |
+
+扫码未确认的话根本拿不到会话；拿得到会话且签名字段一致，说明 qr4 那次登录是成功的、现在仍有约 100 分钟有效期，`refresh` 窗口约 30 天。**qr5 这次不需要再扫。**
+
+### 6.2 旧服务的列表接口根本不存在
+
+`list_note` / `get_note_list` / `list_doc` / `get_doc_list` / `search_note` / `get_home_page` 全部 HTTP 404。旧 notebook 服务只暴露 `get_doc_sig` / `get_doc` / `set_doc` / `add_doc` / `get_note_link_jump` 这几个，没有「列出我的笔记」的能力——进一步印证它与当前笔记产品不是同一个数据源。
+
+### 6.3 set_doc 形状阶梯（靶子只用自建笔记 `7536786351870779`）
+
+11 组请求体形状，全部失败，分三类：
+
+| 类别 | 触发条件 | 返回 |
+| --- | --- | --- |
+| docid 被拒 | 无顶层 `docid`，或 `doc_info` 里用 `doc_id`，或 `doc_content` 换成数组/字符串/无 content_format | `100001 set doc_info docid is unvalid` |
+| 空指针 | 顶层 `docid` + `doc_info` + `doc_content` 同时给 | `31 runtime error: invalid memory address or nil pointer dereference` |
+| 缺 doc_info | 只给 `docid` + `content` | `100001 doc_info is nil` |
+
+`code 31` 是这一轮新出现的：说明带上顶层 `docid` 时请求进了更深的处理路径，然后崩在某个未初始化的结构上。它不代表 docid 通过——把同样内容挪进 `doc_info` 后立刻退回 `docid is unvalid`。**没有一组形状写成功。**
+
+### 6.4 没有笔记被改动
+
+写后逐一比对官方 `get_doc_content` fmt2 正文的 sha1，四篇全部一致：
+
+| 笔记 | 长度 | sha1 前后 | modify_time |
+| --- | --- | --- | --- |
+| 目标笔记B `7536747403565698` | 52 | `6adfbe8c…` 不变 | 仍 12-10 19:03 |
+| Loop Engineering `7472967327962936` | 1136 | `df944592…` 不变 | 仍 12-10 16:43 |
+| 记忆文件模板 `7530497869625438` | 1171 | `111f60fb…` 不变 | 仍 11-23 13:10 |
+| 3B 靶子 `7536786351870779` | 27 | `8e0123f4…` 不变 | 仍 12-10 21:38 |
+
+证据：`docs/evidence/set-doc-recheck-2212.json`。
+
+### 6.5 复核结论
+
+3B 判定维持：**鉴权成立，写入通道不成立**。qr5 不必再扫；再扫一次也不会改变 `notebook/logic` 与当前笔记产品数据不互通这一层。下一步仍是二选一：抓桌面客户端宿主的真实保存请求，或在已登录网页端观察保存请求。

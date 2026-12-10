@@ -1,0 +1,66 @@
+{
+  "probed_at": "2026-12-10T14:12:59Z",
+  "purpose": "qr5 重扫后的复核：鉴权是否因扫码未确认而失效、set_doc 是否仍不可用",
+  "session": {
+    "source": "qr4 扫码会话（仍在有效期内，未重新扫码）",
+    "user_id_masked": "001a49aef2c0****",
+    "token_expires_in_sec_at_start": 6507,
+    "refresh_expires_in_sec_at_start": 2591307
+  },
+  "auth_checks": {
+    "get_doc_sig": {
+      "request": {"docid": "7536747403565698"},
+      "response": {"code": 0, "msg": "ok", "upload_sig": "KqBZAe4o0j4Nnfp48fofxe"}
+    },
+    "get_note_link_jump": {
+      "request": {"target_docid": "7536747403565698"},
+      "response": {"code": 0, "is_deleted": false, "jump_url": "chrome://note?docid=7536747403565698", "msg": "ok"}
+    }
+  },
+  "get_doc": [
+    {"docid": "7536747403565698", "source": "user note B", "response": {"code": 100006, "msg": "GetDoc doc is delete"}},
+    {"docid": "7536786351870779", "source": "import_doc new", "response": {"code": 100006, "msg": "GetDoc doc is delete"}}
+  ],
+  "list_endpoint_probe": {
+    "note": "旧 notebook 服务没有列表接口",
+    "results": {
+      "list_note": 404,
+      "get_note_list": 404,
+      "list_doc": 404,
+      "get_doc_list": 404,
+      "search_note": 404,
+      "get_home_page": 404
+    }
+  },
+  "set_doc_ladder": [
+    {"shape": "docid + doc_info{docid,title} + doc_content{content:fmt2,content_format:2}", "target": "self note 7536786351870779", "response": {"code": 31, "msg": "runtime error: invalid memory address or nil pointer dereference"}},
+    {"shape": "docid + doc_info{docid,title,doc_type,create_time,modify_time} + doc_content", "response": {"code": 31, "msg": "runtime error: invalid memory address or nil pointer dereference"}},
+    {"shape": "docid + doc_info{docid,title} + content(fmt2) + content_format", "response": {"code": 31, "msg": "runtime error: invalid memory address or nil pointer dereference"}},
+    {"shape": "docid + content(fmt2) + content_format（无 doc_info）", "response": {"code": 100001, "msg": "doc_info is nil"}},
+    {"shape": "docid + doc_info{docid,title} + doc_content{content:JSON字符串,content_format:2}", "response": {"code": 31, "msg": "runtime error: invalid memory address or nil pointer dereference"}},
+    {"shape": "doc_info{docid,title,doc_content{...}}（无顶层 docid）", "response": {"code": 100001, "msg": "set doc_info docid is unvalid"}},
+    {"shape": "doc_info{doc_id,title}（下划线字段名）", "response": {"code": 100001, "msg": "set doc_info docid is unvalid"}},
+    {"shape": "doc_info{docid,title} + doc_content(fmt2 数组)", "response": {"code": 100001, "msg": "set doc_info docid is unvalid"}},
+    {"shape": "doc_info{docid,title} + doc_content{content_string,content_format}", "response": {"code": 100001, "msg": "set doc_info docid is unvalid"}},
+    {"shape": "doc_info{docid,title} + doc_content{content}（无 content_format）", "response": {"code": 100001, "msg": "set doc_info docid is unvalid"}},
+    {"shape": "docid + doc_info{docid,title,doc_content} + doc_content", "response": {"code": 31, "msg": "runtime error: invalid memory address or nil pointer dereference"}}
+  ],
+  "set_doc_summary": {
+    "conclusion": "docid 校验从未通过。带顶层 docid 时进入更深的空指针路径（code 31），去掉顶层 docid 或换字段名则一律回到 100001 docid is unvalid。无一组形状写成功。",
+    "note_touched": false
+  },
+  "notes_modify_time": [
+    {"id": "7536747403565698", "title": "IMA双链测试-目标笔记B", "create": "2026-12-10T11:03:27.887Z", "modify": "2026-12-10T11:03:27.887Z"},
+    {"id": "7536747424537699", "title": "IMA双链测试-引用笔记A", "create": "2026-12-10T11:03:32.538Z", "modify": "2026-12-10T11:03:32.538Z"},
+    {"id": "7536747638426313", "title": "IMA双链测试-引用笔记A2", "create": "2026-12-10T11:04:23.631Z", "modify": "2026-12-10T11:05:20.918Z"},
+    {"id": "7472967327962936", "title": "Loop Engineering（循环工程）", "modify": "2026-12-10T08:43:30.367Z"},
+    {"id": "7530497869625438", "title": "记忆文件模板", "modify": "2026-11-23T05:10:14.631Z"},
+    {"id": "7536786351870779", "title": "IMA双链测试-3B靶子", "create": "2026-12-10T13:38:13.428Z", "modify": "2026-12-10T13:38:13.428Z"}
+  ],
+  "content_hash_before_after": [
+    {"id": "7536747403565698", "len": 52, "sha1_before": "6adfbe8c035d4d23fe436d31b7d11ebaa16bd16e", "sha1_after": "6adfbe8c035d4d23fe436d31b7d11ebaa16bd16e", "changed": false},
+    {"id": "7472967327962936", "len": 1136, "sha1_before": "df944592e98d957ee30bfe1016a8efbdf7ca8008", "sha1_after": "df944592e98d957ee30bfe1016a8efbdf7ca8008", "changed": false},
+    {"id": "7530497869625438", "len": 1171, "sha1_before": "111f60fbfb2c5fc2225b835295d79a65f1799b8e", "sha1_after": "111f60fbfb2c5fc2225b835295d79a65f1799b8e", "changed": false},
+    {"id": "7536786351870779", "len": 27, "sha1_before": "8e0123f405587de9d79c221a9e5cbd988f99b870", "sha1_after": "8e0123f405587de9d79c221a9e5cbd988f99b870", "changed": false}
+  ]
+}
