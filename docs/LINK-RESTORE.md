@@ -1,4 +1,4 @@
-# 拉取侧双链还原（单 2B）
+﻿# 拉取侧双链还原（单 2B）
 
 结论：`note-link.js` 已可用，14 条单测全绿；四条边界全部有实测用例；尚未接进 `ImaPushPlugin`（接线是单独一单）。
 
@@ -52,3 +52,45 @@
 - 接线：`ImaPushPlugin` 拉取分支目前走 markdown 文本，需要改成「取 fmt2 → `renderFmt2Doc` → 落盘」，并把 vault 的 docId 索引传给 `resolve`。这一步要动那 990 行，按约定单独一单。
 - 推送：`toInlineLinkNode` 已备好，等方案 A（登录态 `set_doc`）打通后在推送侧替换普通链接。
 - 待定策略项：未命中目标是「悬空链」还是「纯文本」，建议做成 `missing` 配置，默认悬空链（可见、可点开）。
+
+---
+
+# 拉取接线（本单）
+
+## 改了什么
+
+| 位置 | 函数 / 行号 | 作用 |
+| --- | --- | --- |
+| `main.js` | `ImaApi.getDocContent` `647` | 调 `openapi/note/v1/get_doc_content`，fmt2 取节点树 |
+| `main.js` | `noteIndexPath/saveNoteIndex/rebuildNoteIndex/loadNoteIndex` `1534`–`1582` | docId→路径索引的读写与重建 |
+| `main.js` | `processPullEntries` `1584` | 条目过滤增加笔记通道（`PULLABLE_TYPES` 本身未改）；笔记走 fmt2 落盘，冲突不覆盖 `1702` 收尾保存索引 |
+| `note-pull.js` | 新文件 | `pullNoteFile`：fmt2 → `renderFmt2Doc` → frontmatter + 落盘；写前比对，绝不覆盖 |
+| `note-index.js` | 新文件 | 索引结构、frontmatter 解析、`noteIdFromMediaId`、`isStale`、`buildFromFiles` |
+
+推送分支、`ImaPushPlugin` 既有拉取循环的文件通道均未改。`PULLABLE_TYPES` 常量原文不变（`test/regression-constants.test.cjs` 守住）。
+
+## 笔记通道为什么单列
+
+- 知识库列表里笔记的 `media_type = 11`、`media_id = note_<uid>_<noteId>`；文件通道的签名 URL 拿不到节点树，fmt2 只能走 `get_doc_content(note_id)`。
+- 实测：拿 `markdown_…` 的 media_id 打 `get_doc_content` 返回 `code 210005 GetNoteContent not author`，说明该接口只认笔记对象。
+- 因此笔记在过滤时作为独立分支放行，文件白名单与大小上限保持原样。
+
+## 索引写在哪、什么时候建、失败了怎么办
+
+- **位置**：`<插件目录>/note-index.json`（`manifest.dir`，通常 `.obsidian/plugins/tencent-ima-sync/`），JSON 结构 `{version:1, entries:{docId:{title,path}}}`。
+- **真源**：每篇拉下来的笔记 frontmatter 写 `ima_note_id`（另带 `ima_media_id`、`ima_kb`）。索引只是缓存。
+- **建索引**：每轮拉取第一次遇到笔记条目时懒加载；有缓存且所有路径仍存在就直接用；索引文件缺失、JSON 损坏、或任一缓存路径已不存在（文件被移动/改名/删除）→ 扫全 vault Markdown 的 frontmatter 重建并回写。
+- **失败隔离**：读/写索引失败只 `console.warn`，不抛给拉取；重建失败则用空索引继续，引用降级为悬空 `[[title]]`。索引写不进最多让下次多扫一遍。
+- **改名语义**：本地文件改名后，重建从新文件名得到新 `title/path`，`docId` 不变；渲染出 `[[新名|ima 里的旧标题]]`。
+
+## 回归与验证
+
+- `node --test`：31 条全绿（原 14 + 索引 6 + 笔记拉取 8 + 常量回归 3）。
+- 临时 vault 端到端（`test/note-pull.test.cjs` 07）：真实 `%TEMP%` 目录内造「命中 / 悬空 / 重复」三种引用，断言 `[[已有笔记]]` 两处、`[[未归档笔记]]` 一处、`unresolved=[999]`，验完即删。
+- 真实 ima 笔记只读验证：测试笔记 `7536747638426313` → fmt2 → `[[IMA双链测试-目标笔记B]]`，`unresolved=0`，临时目录已删。
+- 冲突/相同两条走 `pullNoteFile`：不同内容返回 `conflict` 且文件字节不变；相同返回 `same` 不重写。
+
+## 已知保真缺口（不阻塞本单）
+
+- 当前 `note-link.js` 覆盖 `h1..h6 / p / blockquote / ul / ol / code / hr / inline_link / a / img`；ima fmt2 的列表是 `p + indent/listGroup/listStyleType`，粗体是 text 节点上的 `bold:true`，这两类暂未还原成 Markdown 列表/加粗。属于「格式保真」而非「双链正确性」，另单处理。
+
