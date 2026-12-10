@@ -62,6 +62,8 @@ const crypto = require('crypto');
 const fs = require('fs');
 const https = require('https');
 const nodePath = require('path');
+const noteIndexLib = require('./note-index.js');
+const notePull = require('./note-pull.js');
 
 const BASE = 'https://ima.qq.com';
 const TIMEOUT_MS = 30000;
@@ -641,6 +643,14 @@ class ImaApi {
     return j.data || {};
   }
   testConnection() { return this.listAddableKBs(); }
+  /* 笔记正文: fmt2 = JSON 节点树, 双链身份 (docId) 只在这个格式里存在 */
+  async getDocContent(noteId, format) {
+    const d = await this.post('/openapi/note/v1/get_doc_content', {
+      note_id: String(noteId),
+      target_content_format: format == null ? 2 : format
+    });
+    return d.content || '';
+  }
   /* 拉取方向: 递归列出知识库全部条目 (文件夹下钻 + 游标分页, 最多 2000 条)。
      IMA 的 get_knowledge_list 是分层返回: 根目录只给顶层条目, 文件夹(media_type=99)
      内部内容必须带 folder_id 再次请求 —— 旧版只拉根目录, 文件夹里的文件永远拉不到。
@@ -1518,9 +1528,62 @@ class ImaPushPlugin extends Plugin {
     }
   }
 
+  /* ---------- docId -> 本地路径索引 (拉取侧双链 resolve 用) ----------
+     真源是各笔记 frontmatter 的 ima_note_id, 索引文件只是缓存:
+     丢失 / 损坏 / 指向的文件被移动改名 -> 全量重扫一次, 不拖死拉取 */
+  noteIndexPath() {
+    const dir = (this.manifest && this.manifest.dir)
+      ? String(this.manifest.dir)
+      : '.obsidian/plugins/tencent-ima-sync';
+    return dir.replace(/\/+$/, '') + '/note-index.json';
+  }
+  async saveNoteIndex(idx) {
+    try {
+      await withTimeout(this.app.vault.adapter.write(this.noteIndexPath(), JSON.stringify(idx.toJSON())), '写入笔记索引');
+    } catch (e) {
+      /* 索引写不进只影响下次启动要多扫一遍, 不影响本次拉取 */
+      console.warn('[ima-push] 笔记索引写入失败:', safeErrMsg(e));
+    }
+  }
+  async rebuildNoteIndex() {
+    try {
+      const rows = [];
+      for (const f of this.app.vault.getMarkdownFiles()) {
+        try {
+          rows.push({ path: f.path, text: await vaultIO(this.app.vault.cachedRead(f), '扫描 ' + f.path) });
+        } catch (e) { /* 单文件读失败跳过, 不拖死索引 */ }
+      }
+      const idx = noteIndexLib.buildFromFiles(rows);
+      this._noteIndex = idx;
+      await this.saveNoteIndex(idx);
+      return idx;
+    } catch (e) {
+      console.warn('[ima-push] 笔记索引重建失败, 本次按空索引继续:', safeErrMsg(e));
+      this._noteIndex = new noteIndexLib.NoteIndex();
+      return this._noteIndex;
+    }
+  }
+  async loadNoteIndex() {
+    const path = this.noteIndexPath();
+    try {
+      const ad = this.app.vault.adapter;
+      if (ad && typeof ad.exists === 'function' && await ad.exists(path)) {
+        const idx = noteIndexLib.NoteIndex.fromJSON(await withTimeout(ad.read(path), '读取笔记索引'));
+        /* 缓存路径失效(文件被移动/改名)时重扫, 保证 docId 仍指向现有路径 */
+        if (!noteIndexLib.isStale(idx, (p) => !!this.app.vault.getAbstractFileByPath(p))) {
+          this._noteIndex = idx;
+          return idx;
+        }
+      }
+    } catch (e) {
+      console.warn('[ima-push] 笔记索引读取失败, 改为重建:', safeErrMsg(e));
+    }
+    return this.rebuildNoteIndex();
+  }
   /* 核心拉取循环: 目录创建 + 逐条目下载/比对/落地 (pullAll 与 pullRulesOnly 共用) */
   async processPullEntries(entries, stats, errors) {
-    const pullable = entries.filter(x => PULLABLE_TYPES.has(x.mediaType));
+    /* 文件仍按原白名单; 笔记(media_type 11)走单独的 fmt2 通道, 不改白名单本身 */
+    const pullable = entries.filter(x => PULLABLE_TYPES.has(x.mediaType) || noteIndexLib.isNoteEntry(x));
     stats.total = pullable.length;
     if (!pullable.length) return;   /* 由调用方处理留痕与提示 */
     this.panel.start(pullable.length, '拉取中');
@@ -1538,6 +1601,7 @@ class ImaPushPlugin extends Plugin {
       }
     };
     let done = 0;
+    let noteIndexDirty = false;
     for (const e of pullable) {
       done++;
       try {
@@ -1558,12 +1622,41 @@ class ImaPushPlugin extends Plugin {
         let safeName = (e.title || '').replace(/[\\/:*?"<>|]/g, '_').trim() || ('未命名_' + e.mediaId);
         /* N-4: IMA 的 title 常不带扩展名 → 按 media_type 反查补后缀。
            否则落地文件无扩展名: Obsidian 不识别为笔记、系统双击关联错程序 */
-        if (!/\.[a-z0-9]+$/i.test(safeName)) {
+        if (noteIndexLib.isNoteEntry(e)) {
+          if (!/\.md$/i.test(safeName)) safeName += '.md';
+        } else if (!/\.[a-z0-9]+$/i.test(safeName)) {
           const ext = EXT_BY_TYPE[e.mediaType];
           if (ext) safeName += '.' + ext;
         }
         const targetPath = (dir ? dir + '/' : '') + safeName;
         const existing = this.app.vault.getAbstractFileByPath(targetPath);
+        if (noteIndexLib.isNoteEntry(e)) {
+          /* 笔记通道: fmt2 -> [[双链]] -> 落盘; 冲突不覆盖, 与文件通道同一条纪律 */
+          if (!this._noteIndex) this._noteIndex = await this.loadNoteIndex();
+          const r = await notePull.pullNoteFile({
+            getFmt2: (noteId) => this.api.getDocContent(noteId, 2),
+            index: this._noteIndex,
+            exists: () => !!existing,
+            readText: () => vaultIO(this.app.vault.cachedRead(existing), '读取 ' + targetPath),
+            writeText: (p, text) => vaultIO(this.app.vault.create(p, text), '写入 ' + p),
+            stripFrontmatter: stripFrontmatter,
+            hash: hashStr,
+            missing: this.settings.noteMissing || 'wikilink',
+            onIndex: (id, rec) => { this._noteIndex.set(id, rec); noteIndexDirty = true; }
+          }, e, targetPath);
+          if (r.unresolved && r.unresolved.length) {
+            r.unresolved.forEach(u => errors.push(targetPath + ' — 引用目标 docId ' + (u.docId || '?') + ' 不在本地 vault，已写入悬空链'));
+          }
+          if (r.result === 'same') { stats.same++; continue; }
+          if (r.result === 'conflict') {
+            stats.conflict++;
+            errors.push(targetPath + ' — 本地与远端内容不同，为保护本地修改未覆盖');
+            continue;
+          }
+          stats.created++;
+          this.panel.update(done, pullable.length, e.title);
+          continue;
+        }
         /* 取原文: get_media_info -> 签名 URL + headers -> GET */
         const info = await this.api.getMediaInfo(e.mediaId);
         const ui = info.url_info;
@@ -1606,6 +1699,7 @@ class ImaPushPlugin extends Plugin {
         this.panel.update(done, pullable.length, e.title);
       }
     }
+    if (noteIndexDirty && this._noteIndex) await this.saveNoteIndex(this._noteIndex);
   }
 
   /* ---------- IMA -> OB 拉取 ---------- */
@@ -1653,6 +1747,8 @@ class ImaPushPlugin extends Plugin {
     const o = Object.assign({ full: false }, opts || {});
     const stats = { total: 0, created: 0, same: 0, conflict: 0, failed: 0 };
     const errors = [];
+    /* 每轮拉取重新校验索引缓存, 让「文件被改名/移动」在本轮就生效 */
+    this._noteIndex = null;
     try {
       /* 逐库拉取条目列表, 汇总后统一处理 */
       const entries = [];
