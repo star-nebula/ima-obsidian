@@ -1427,7 +1427,7 @@ class ImaPushPlugin extends Plugin {
      opts.compare : 执行服务端存在性校验(远端已删→自动重传); 逐行调用保持原行为不比对 */
   async runPush(rules, batch, deferFinish, opts) {
     const o = Object.assign({ force: false, full: false, compare: false }, opts || {});
-    const stats = { total: 0, created: 0, renamed: 0, skipped: 0, failed: 0, conflict: 0 };
+    const stats = { total: 0, created: 0, renamed: 0, skipped: 0, failed: 0, conflict: 0, unresolved: [] };
     const errors = [];
     /* 4I: 每轮重新取当前通道的知识库列表, 不沿用上一轮/设置页的缓存 */
     this._kbRoutingReady = false;
@@ -1511,8 +1511,12 @@ class ImaPushPlugin extends Plugin {
           console.warn('[ima-push] 服务端存在性校验失败, 退回纯本地增量模式:', redactText(safeErrMsg(e)));
         }
       }
-      /* 比对结束(或强制重传跳过比对), 进入上传阶段 */
-      await this.processPushFiles(resolvable, f => o.force || forceSet.has(f.path), stats, errors, preHashes);
+      /* 比对结束(或强制重传跳过比对), 进入上传阶段。
+         4J: 只在本轮待推送文件内按 [[双链]] 依赖排序, 被引用方先推, 同批后推的笔记才能拿到 docId */
+      const ordered = await this.orderPushBatch(resolvable);
+      await this.processPushFiles(ordered, f => o.force || forceSet.has(f.path), stats, errors, preHashes);
+      /* 4J: 未解析双链必须让用户看见; 整轮合并成一条 Notice, 不按目标/文件刷屏 */
+      if (stats.unresolved.length) new Notice(this.unresolvedNoticeText(stats.unresolved), 10000);
 
       this.settings.lastPushAt = Date.now();
       if (o.full) {
@@ -1525,6 +1529,7 @@ class ImaPushPlugin extends Plugin {
           skipped: stats.skipped,
           conflict: stats.conflict,
           failed: stats.failed,
+          unresolved: stats.unresolved.slice(0, 20),
           errors: errors.slice(0, 20).map(redactText)
         };
       }
@@ -1534,9 +1539,11 @@ class ImaPushPlugin extends Plugin {
 
       const msg = o.full
         ? '完成：新增 ' + stats.created + ' / 换名 ' + stats.renamed + ' / 跳过 ' + stats.skipped + ' / 失败 ' + stats.failed +
-          (stats.conflict ? '（其中冲突另存 ' + stats.conflict + ' 篇，原笔记未动）' : '')
+          (stats.conflict ? '（其中冲突另存 ' + stats.conflict + ' 篇，原笔记未动）' : '') +
+          (stats.unresolved.length ? ' / 双链未解析 ' + stats.unresolved.length + ' 篇' : '')
         : '同步完成（上传）：新增 ' + stats.created + ' / 跳过 ' + stats.skipped + ' / 失败 ' + stats.failed +
-          (stats.conflict ? ' / 冲突另存 ' + stats.conflict : '');
+          (stats.conflict ? ' / 冲突另存 ' + stats.conflict : '') +
+          (stats.unresolved.length ? ' / 双链未解析 ' + stats.unresolved.length + ' 篇' : '');
       if (!deferFinish) this.panel.finish(msg, errors.length > 0);
       if (o.full) {
         if (errors.length) console.warn('[ima-push] failures:', errors.map(redactText));
@@ -1567,6 +1574,14 @@ class ImaPushPlugin extends Plugin {
         this.panel.update(done - 1, resolvable.length, file.name);
         const r = await this.pushFile(file, isForce(file), false, preHashes && preHashes.get(file.path));
         this.panel.update(done, resolvable.length, file.name);
+        if (r.unresolved && r.unresolved.length) {
+          const list = stats.unresolved || (stats.unresolved = []);
+          list.push({
+            path: file.path,
+            name: r.name || file.basename || file.name,
+            targets: r.unresolved.slice()
+          });
+        }
         if (r.result === 'skipped') stats.skipped++;
         else if (r.result === 'created') stats.created++;
         else if (r.result === 'conflict') { stats.conflict++; stats.created++; }
@@ -2023,6 +2038,7 @@ class ImaPushPlugin extends Plugin {
       skipped: stats.skipped !== undefined ? (stats.skipped || 0) : ((stats.same || 0) + (stats.conflict || 0)),
       conflict: stats.conflict || 0,
       failed: stats.failed || 0,
+      unresolved: Array.isArray(stats.unresolved) ? stats.unresolved.slice(0, 5) : [],
       /* INFO-03/VULN-01: 落盘前统一脱敏, 防止敏感片段随 data.json 扩散 */
       errors: (errors || []).slice(0, 5).map(redactText)
     });
@@ -2257,6 +2273,39 @@ class ImaPushPlugin extends Plugin {
     return notePush.findLinkFile(target, this._pushFiles);
   }
 
+  /* 4J: 只排本轮待推送文件(被引用方先推), 不扩到全 vault.
+     读正文/排序失败就保持原顺序: 排序只是提高同轮引用命中率, 不能反过来阻断上传 */
+  async orderPushBatch(files) {
+    try {
+      const items = [];
+      for (const file of files) {
+        const info = fileTypeInfo(file.name);
+        let markdown = '';
+        if (info && info.media_type === MEDIA_TYPE_MD) {
+          const raw = await vaultIO(this.app.vault.cachedRead(file), '读取 ' + file.name);
+          markdown = stripFrontmatter(raw);
+        }
+        items.push({ path: file.path, markdown: markdown, file: file });
+      }
+      const ordered = notePush.orderPushFiles(items, { resolveFile: (t) => this.pushLinkFile(t) });
+      return ordered.map((it) => it.file);
+    } catch (e) {
+      console.warn('[ima-push] 双链排序失败, 保持原顺序:', redactText(safeErrMsg(e)));
+      return files;
+    }
+  }
+
+  /* 4J: 未解析双链的批次级提示文案; 调用方保证每轮只弹一条 */
+  unresolvedNoticeText(list) {
+    const parts = (list || []).map((u) => {
+      const targets = (u.targets || []).map((t) => '《' + t + '》').join('、');
+      return '《' + (u.name || u.path || '未命名') + '》有 ' + (u.targets || []).length +
+        ' 条双链在 ima 侧找不到对应笔记，已保留原文，下次同步会自动补' +
+        (targets ? '（' + targets + '）' : '');
+    });
+    return '知识库同步：' + parts.join('；');
+  }
+
   /* 本地路径 -> ima 笔记编号: 推送记录优先, 其次拉取索引, 最后读 frontmatter */
   async noteIdForPath(path) {
     const st = this.settings.fileStates[path];
@@ -2281,7 +2330,12 @@ class ImaPushPlugin extends Plugin {
     const map = new Map();
     for (const target of notePush.wikilinkTargets(markdown)) {
       const file = this.pushLinkFile(target);
-      if (!file || file.path === selfPath) continue;   /* 自引用保留原文: 目标编号尚未确定/指向自身无意义 */
+      if (!file) continue;
+      if (file.path === selfPath) {
+        /* 自引用保留原文, 但它不是"欠账": 标记成已处理, 否则会被 unresolved 每轮重推 */
+        map.set(target, { self: true });
+        continue;
+      }
       const docId = await this.noteIdForPath(file.path);
       if (!docId) continue;
       map.set(target, { docId: docId, title: file.basename });
@@ -2339,7 +2393,7 @@ class ImaPushPlugin extends Plugin {
         const kbName = (kbLabel && kbLabel.name) || String(kbId);
         const error = '笔记已建但未挂入库（知识库「' + kbName + '」：' +
           (attach.msg || ('code ' + attach.code)) + '）';
-        this.settings.fileStates[file.path] = {
+        const failedState = {
           pushHash: hash,
           kbId: kbId,
           uploadedName: title + '.md',
@@ -2349,16 +2403,22 @@ class ImaPushPlugin extends Plugin {
           kbAttachError: error,
           syncedAt: Date.now()
         };
+        /* 4J: 挂库失败也要留下未解析清单, 下次重推时一并补引用 */
+        if (r.unresolved.length) failedState.unresolved = r.unresolved.slice();
+        this.settings.fileStates[file.path] = failedState;
         if (this._noteIndex) this._noteIndex.set(r.noteId, { title: title, path: file.path });
         if (saveNow) await this.saveSettings();
         console.warn('[ima-push] ' + file.path + ': ' + error);
         /* 批量推送和单篇推送都从这里走: 直接提示用户; pushCurrent 见 notified 后不再重复弹 */
         new Notice('知识库同步：' + error, 10000);
-        return { result: 'failed', name: title, noteId: r.noteId, error: error, notified: true };
+        return {
+          result: 'failed', name: title, noteId: r.noteId, error: error, notified: true,
+          unresolved: r.unresolved
+        };
       }
     }
 
-    this.settings.fileStates[file.path] = {
+    const nextState = {
       pushHash: hash,
       kbId: kbId,
       uploadedName: title + '.md',
@@ -2369,9 +2429,12 @@ class ImaPushPlugin extends Plugin {
       kbAttached: needAttach ? true : (st && st.kbAttached),
       syncedAt: Date.now()
     };
+    /* 4J: 未解析双链是"欠账", 下次同步据此强制重推补引用; 解析干净时清掉 */
+    if (r.unresolved.length) nextState.unresolved = r.unresolved.slice();
+    this.settings.fileStates[file.path] = nextState;
     if (this._noteIndex) this._noteIndex.set(r.noteId, { title: title, path: file.path });
     if (saveNow) await this.saveSettings();
-    return { result: r.mode === 'conflict' ? 'conflict' : 'created', name: title };
+    return { result: r.mode === 'conflict' ? 'conflict' : 'created', name: title, unresolved: r.unresolved };
   }
 
   /* saveNow=false 时由批量调用方(processPushFiles)按检查点统一落盘;
@@ -2431,7 +2494,16 @@ class ImaPushPlugin extends Plugin {
 
     await this.ensureKbInRoute(kbId);
     /* 上次挂库失败(kbAttached=false)的条目不能因内容没变而跳过, 否则永远停在孤儿状态 */
-    if (!force && st && st.pushHash === h && st.kbId === kbId && st.kbAttached !== false) return { result: 'skipped' };
+    const hasUnresolved = !!(st && Array.isArray(st.unresolved) && st.unresolved.length);
+    /* 4J: 旧 OpenAPI import_doc 的 fileState 有 hash 但没有会话 noteId;
+       会话路由下若按 hash 跳过, 这篇永远拿不到 noteId, 指向它的双链会一直 unresolved */
+    const needsSessionNoteId = route === 'session' && info.media_type === MEDIA_TYPE_MD &&
+      !(st && st.noteId);
+    /* 4J: 上轮有双链没解析出来的文件欠一次补引用, 即使正文 hash 没变也重推;
+       没有 unresolved 的文件仍按 hash 跳过 —— 绝不把 skipped 一律改成重推 */
+    if (!force && !hasUnresolved && !needsSessionNoteId && st &&
+        st.pushHash === h && st.kbId === kbId && st.kbAttached !== false)
+      return { result: 'skipped' };
 
     /* 分流: 会话模式一律走内部笔记接口(add_doc/set_doc)，普通笔记也落成 fmt2 纯文本；
        OpenAPI 模式保留 import_doc 老路径，含 [[双链]] 时只能退化成纯文本。 */
@@ -2528,6 +2600,8 @@ class ImaPushPlugin extends Plugin {
       this.panel.update(0, 1, file.name);
       const r = await this.pushFile(file, false, true);
       this.panel.update(1, 1, file.name);
+      if (r.unresolved && r.unresolved.length)
+        new Notice(this.unresolvedNoticeText([{ name: r.name || file.basename, targets: r.unresolved }]), 10000);
       if (r.result === 'skipped')
         this.panel.finish(inScope ? '内容没变，已跳过' : '当前笔记没有变化，已跳过', false);
       else if (r.result === 'failed') {
