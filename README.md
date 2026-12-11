@@ -40,9 +40,14 @@
 
 ## 安装（手动）
 
-1. 从 [Releases](https://github.com/error-YANG/obsidian-tencent-ima/releases) 下载最新版的 `main.js`、`manifest.json`、`versions.json`；
-2. 放进 `<vault>/.obsidian/plugins/tencent-ima-sync/`（目录名必须与插件 id 一致），使该目录下**直接**是 `main.js`、`manifest.json`；
+发布产物是仓库 **`dist/` 目录下的三件套**（`main.js`、`manifest.json`、`versions.json`），
+`dist/main.js` 已经把全部本地模块打包成一个文件：
+
+1. 取 `dist/` 下的 `main.js`、`manifest.json`、`versions.json`（[Releases](https://github.com/error-YANG/obsidian-tencent-ima/releases) 或本仓库 `dist/` 目录）；
+2. 放进 `<vault>/.obsidian/plugins/tencent-ima-sync/`（目录名必须与插件 id 一致），使该目录下**直接**是这三个文件；
 3. 重启 Obsidian → `设置 → 第三方插件` → 启用 **IMA知识库同步**。
+
+> 不要直接拷仓库根目录的 `main.js`：它是开发入口，会 `require` 同目录的 `note-*.js` 与 `tools/ima-login.js`，单独拷过去会报 `Cannot find module`。发布前用 `node tools/build.js` 生成 `dist/`。
 
 ## 配置
 
@@ -73,7 +78,14 @@
 ## 仓库结构
 
 ```
-main.js          # 插件全部逻辑（单文件，无构建步骤）
+main.js          # 开发入口（多文件源码，不能单独安装）
+note-link.js     # 双链还原/构造
+note-index.js    # docId -> 本地路径索引
+note-pull.js     # 笔记拉取（fmt2 -> markdown）
+note-push.js     # 笔记推送（markdown -> fmt2、add_doc/set_doc）
+push-records.js  # 推送记录与冲突防护
+tools/           # 构建脚本与扫码登录工具
+dist/            # 发布产物（三件套，安装时只拷这里）
 manifest.json    # 插件元信息（Obsidian 读取）
 versions.json    # 版本 ↔ 最低 Obsidian 版本映射
 CHANGELOG.md     # 变更日志（逐条记录改动与验证方式）
@@ -86,12 +98,15 @@ LICENSE          # MIT
 
 ## 开发
 
-单文件 `main.js`，改完做两件事：
+源码是多文件（`main.js` + 五个模块 + `tools/ima-login.js`），改完做三件事：
 
 ```bash
 node --check main.js          # 语法自检
+node --test                   # 全量单测
+node tools/build.js           # 重新生成 dist/main.js（发布产物）
 ```
 
+`node tools/build.js --check` 只校验 `dist/` 是否与源码一致（提交前/CI 用）。
 然后在 Obsidian 里**重载插件**（设置里关闭再开启，或重启 Obsidian）—— `main.js` 不热重载。控制台出现 `[ima-sync] loaded v0.7.0 (...)` 即说明新代码已生效。
 
 ## 免责声明

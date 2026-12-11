@@ -1,0 +1,4 @@
+# 生成的发布产物必须逐字节稳定: 不做换行转换
+dist/main.js -text
+dist/manifest.json -text
+dist/versions.json -text
