@@ -2675,12 +2675,20 @@ class ImaPushPlugin extends Plugin {
 
     /* 新建的笔记默认在 IMA 笔记空间; 选了目标库就挂进去。
        4I: 挂库失败必须如实计失败, 但保留 noteId, 下次不会重复建孤儿。
-       上次挂库失败的条目(kbAttached=false)即使内容没变也重试挂库。 */
-    const needAttach = !!kbId && (r.mode === 'add' || r.mode === 'conflict' || !!(st && st.kbAttached === false));
+       上次挂库失败的条目(kbAttached=false)即使内容没变也重试挂库;
+       旧通道 fileState 的 kbId 与当前归一后 kbId 不一致时, 即使已有 noteId 也要重挂。 */
+    const oldKbId = st && st.kbId ? String(st.kbId) : '';
+    const kbRouteChanged = !!oldKbId && oldKbId !== String(kbId);
+    const needAttach = !!kbId && (r.mode === 'add' || r.mode === 'conflict'
+      || !!(st && st.kbAttached === false) || kbRouteChanged);
     if (needAttach) {
       const attach = await this.attachNoteToKb(r.noteId, kbId);
       if (!attach.ok) {
-        const error = '笔记已建但未挂入库（' + (attach.msg || ('code ' + attach.code)) + '）';
+        const kbLabel = ((this._kbRouteState && this._kbRouteState.list) || [])
+          .find((k) => String(k.id) === String(kbId));
+        const kbName = (kbLabel && kbLabel.name) || String(kbId);
+        const error = '笔记已建但未挂入库（知识库「' + kbName + '」：' +
+          (attach.msg || ('code ' + attach.code)) + '）';
         this.settings.fileStates[file.path] = {
           pushHash: hash,
           kbId: kbId,
@@ -2694,7 +2702,9 @@ class ImaPushPlugin extends Plugin {
         if (this._noteIndex) this._noteIndex.set(r.noteId, { title: title, path: file.path });
         if (saveNow) await this.saveSettings();
         console.warn('[ima-push] ' + file.path + ': ' + error);
-        return { result: 'failed', name: title, noteId: r.noteId, error: error };
+        /* 批量推送和单篇推送都从这里走: 直接提示用户; pushCurrent 见 notified 后不再重复弹 */
+        new Notice('知识库同步：' + error, 10000);
+        return { result: 'failed', name: title, noteId: r.noteId, error: error, notified: true };
       }
     }
 
@@ -2873,7 +2883,8 @@ class ImaPushPlugin extends Plugin {
       else if (r.result === 'failed') {
         const msg = r.error || '上传失败';
         this.panel.finish('上传失败：' + msg, true);
-        new Notice('知识库同步：' + msg, 8000);
+        /* 挂库失败已在 pushNoteViaSession 里弹过带库名的 Notice, 避免同一失败弹两次 */
+        if (!r.notified) new Notice('知识库同步：' + msg, 8000);
       }
       else this.panel.finish('已上传为「' + r.name + '」', false);
     } catch (err) {

@@ -250,6 +250,11 @@ test('4I-3: add_knowledge 非 0 时计 failed、errors 有内容、Notice 含「
 
   await p.pushCurrent();
   assert.ok(notices.some((n) => n.includes('未挂入库')), 'Notice 必须明确提示未挂入库');
+  assert.strictEqual(
+    notices.filter((n) => n.includes('未挂入库')).length,
+    1,
+    '同一失败只能弹一次 Notice'
+  );
   const st = p.settings.fileStates[f.path];
   assert.strictEqual(st.noteId, 'note-1', '失败时也要保留 noteId，避免下次重复建孤儿');
   assert.strictEqual(st.kbAttached, false);
@@ -313,6 +318,66 @@ test('4I-5: 路由不匹配的旧 id 不会传给 add_doc，而是明确报错',
     /不在当前扫码会话列表中/
   );
   assert.ok(!mock.calls.some((c) => c.action === 'add_doc'), '旧 id 绝不能继续下发 add_doc');
+});
+
+test('4I-6: 旧 fileState 已有 noteId 且 kbId 与当前会话不一致时，set_doc 后重挂库', async () => {
+  const f = makeFile('Notes/旧孤儿.md', '正文');
+  const oldId = 'ima_kb_0qTezqy4';
+  const newId = '7537096579374155';
+  const rule = pushRule('Notes', oldId, 'test', { kbIds: [oldId], kbNames: ['test'] });
+  const p = makePlugin({
+    settings: {
+      dirMappings: [rule],
+      fileStates: {
+        'Notes/旧孤儿.md': {
+          pushHash: 'old-hash', kbId: oldId, uploadedName: '旧孤儿.md',
+          mediaId: '', noteId: 'note-old'
+        }
+      }
+    },
+    vault: makeVault([f])
+  });
+  p.listSessionKbs = async () => [{ id: newId, name: 'test' }];
+  const mock = makeSessionMock();
+  wireSession(p, mock);
+  const notePush = require(path.join(ROOT, 'note-push.js'));
+  p.pushGuard = () => ({
+    get: async () => ({ hash: notePush.canonicalDocHash('[]') }),
+    put: async () => {},
+    drop: async () => {},
+    nextConflictTitle: async (id) => '冲突-' + id
+  });
+
+  const r = await p.pushFile(f, false, false);
+  assert.strictEqual(r.result, 'created');
+  assert.ok(mock.calls.some((c) => c.action === 'set_doc'), '已有 noteId 应走 set_doc，不新建');
+  const attach = mock.calls.find((c) => c.action === 'add_knowledge');
+  assert.ok(attach, '旧通道 fileState 首次推送必须重挂库');
+  assert.strictEqual(attach.body.knowledge_base_id, newId);
+  const st = p.settings.fileStates[f.path];
+  assert.strictEqual(st.kbId, newId);
+  assert.strictEqual(st.noteId, 'note-old');
+  assert.strictEqual(st.kbAttached, true);
+});
+
+test('4I-7: 批量推送挂库失败会弹 Notice，同时保留 failed/errors', async () => {
+  const f = makeFile('Notes/批量孤儿.md', '正文');
+  const p = makePlugin({
+    settings: { dirMappings: [pushRule('Notes', '7537096579374155', '我的知识库')] },
+    vault: makeVault([f])
+  });
+  p.listSessionKbs = async () => [{ id: '7537096579374155', name: '我的知识库' }];
+  const mock = makeSessionMock({ addKnowledge: { code: 51, msg: '参数错误' } });
+  wireSession(p, mock);
+  clearNotices();
+
+  await p.runPush(p.settings.dirMappings, 'b4i-notice', true, { full: true });
+  assert.ok(
+    notices.some((n) => n.includes('未挂入库') && n.includes('我的知识库')),
+    '批量挂库失败必须弹 Notice，并写明库名'
+  );
+  assert.strictEqual(p.settings.lastPushResult.failed, 1);
+  assert.ok(p.settings.lastPushResult.errors.some((e) => e.includes('未挂入库')));
 });
 
 test('4I: 会话过期且两套凭据都在时，解析退回 OpenAPI 并只给 ima_kb_ id', async () => {

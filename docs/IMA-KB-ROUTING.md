@@ -33,14 +33,17 @@
 
 `attachNoteToKb()` 返回 `{ ok, code, msg }`，`pushNoteViaSession()` 必须检查：
 
-- `add_knowledge` 非 0：该文件返回 `failed`，`errors[]` 写入「笔记已建但未挂入库（code/msg）」，`lastPushResult.failed` 增加。
+- `add_knowledge` 非 0：该文件返回 `failed`，`errors[]` 写入「笔记已建但未挂入库（库名：code/msg）」，`lastPushResult.failed` 增加。
 - 已建笔记的 `noteId` 仍写入 `fileStates`，并标记 `kbAttached: false`；下次推送即使内容没变也会重试挂库，不会再建一篇孤儿。
-- 单篇 `Push current note` 失败时同时弹 Notice，文案包含「未挂入库」；批量入口在运行失败清单里保留同一句话。
+- 旧 `fileState` 的 `kbId` 与归一后的新 `kbId` 不一致时，即使已有 `noteId`、走 `set_doc`，也会补一次 `add_knowledge`；成功后写回新 `kbId` 和 `kbAttached: true`。
+- 挂库失败路径直接弹 Notice，文案包含「未挂入库」、库名和原因；批量入口同时保留 `failed`、`errors[]`、`lastPushResult`。
+- 单篇 `Push current note` 复用同一条失败 Notice，不再重复弹第二次。
 
 ## 旧数据自愈
 
 - 设置页首次加载当前通道列表后，会顺手归一所有规则；旧 `ima_kb_...` 规则按同名映射到会话 id。
 - 推送/拉取入口也会再归一一次，防止设置页未打开时继续用旧 id。
+- 旧 `fileState` 里的 `kbId` 与规则归一后的 id 不一致时，首次推送会重挂库并写回新 id，不会因为已有 `noteId` 就跳过。
 - 4H 已经产生的孤儿笔记没有删除接口，仍需用户在 IMA 笔记视图手动清理；本单只保证后续不再新建孤儿，并保留 `noteId` 方便定位。
 
 ## 四个入口如何共用

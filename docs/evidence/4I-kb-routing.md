@@ -20,7 +20,7 @@
 
 命令：`node --test`（仓库根目录）
 
-结果：`tests 127 / pass 127 / fail 0`
+结果：`tests 129 / pass 129 / fail 0`
 
 新增 `test/plugin-kb-routing.test.cjs` 6 条：
 
@@ -31,11 +31,13 @@
 | 4I-3 挂库失败 | `add_knowledge` 返回 51：`pushFile` 返回 failed、Notice 含「未挂入库」、`noteId` 保留、`kbAttached=false`；批量运行 `lastPushResult.failed=1` 且 errors 有内容 |
 | 4I-4 无规则推送 | Notice 含「将上传到「我的知识库」」；`add_doc` 与 `add_knowledge` 都使用该库 id |
 | 4I-5 不匹配旧 id | 旧 id 不在会话列表：`pushFile` 抛错，`add_doc` 调用次数 0 |
-| 4I-6 路由切换 | 会话过期且两套凭据都在：列表退回 OpenAPI `ima_kb_` id，会话列表调用次数 0 |
+| 4I-6 旧记录重挂库 | 旧 `fileState` 已有 `noteId`、旧 `kbId`：先 `set_doc`，再按当前会话 id 调 `add_knowledge`；写回新 `kbId`、`kbAttached=true` |
+| 4I-7 批量失败 Notice | 批量挂库失败直接弹 Notice，含「未挂入库」和库名；同时 `lastPushResult.failed=1`、errors 有内容 |
+| 4I 路由切换 | 会话过期且两套凭据都在：列表退回 OpenAPI `ima_kb_` id，会话列表调用次数 0 |
 
 ## 3. 构建与产物
 
-- `node tools/build.js`：生成 `dist/main.js`，8 个模块，224,476 字节
+- `node tools/build.js`：生成 `dist/main.js`，8 个模块，225,297 字节
 - `node tools/build.js --check`：通过
 - `node --check main.js`：通过
 - `dist` 三件套已同步到 `test-vault\.obsidian\plugins\tencent-ima-sync\`，`main.js` SHA-256 与 `dist/main.js` 一致
