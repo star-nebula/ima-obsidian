@@ -64,6 +64,7 @@ const https = require('https');
 const nodePath = require('path');
 const noteIndexLib = require('./note-index.js');
 const notePull = require('./note-pull.js');
+const notePush = require('./note-push.js');
 
 const BASE = 'https://ima.qq.com';
 const TIMEOUT_MS = 30000;
@@ -1329,7 +1330,9 @@ class ImaPushPlugin extends Plugin {
             }
             const kbId = this.resolvePushKb(f.path).kbId;
             const st = this.settings.fileStates[f.path];
-            if (st && st.pushHash === h && st.kbId === kbId)
+            /* 笔记通道(noteId)的条目在知识库同名检查里查不到(md 与 media_type 11 不同),
+               只按本地 hash 判定增量, 不进 unchanged, 避免每轮被误判"远端已删"而重推 */
+            if (st && st.pushHash === h && st.kbId === kbId && !st.noteId)
               unchanged.push({ path: f.path, name: st.uploadedName, kbId });
             this.panel.update(cmpDone, resolvable.length, f.name);
           }
@@ -1392,6 +1395,7 @@ class ImaPushPlugin extends Plugin {
       await this.recordRun('push', stats, errors, batch);
     } finally {
       this._pushTargets = null;   /* INFO-1: 一轮结束释放缓存, 下轮重新读取最新规则 */
+      this._pushFiles = null; /* 推送侧双链目标文件列表同理: 文件增删/改名后下轮重扫 */
     }
   }
 
@@ -1821,6 +1825,98 @@ class ImaPushPlugin extends Plugin {
     try { await this.saveSettings(); } catch (e) { console.error('[ima-push] 运行记录落盘失败', e); }
   }
 
+  /* ---------- 推送侧: [[双链]] -> inline_link (内部 CGI) ----------
+     仅当正文含 [[双链]] 时启用; 其余笔记仍走 import_doc 老路径, 行为不变。
+     双链目标必须是 ima 侧已有笔记(本地有 ima_note_id 或曾推送过), 否则保留原文纯文本。 */
+  requireImaLogin() {
+    if (this._imaLogin) return this._imaLogin;
+    try {
+      this._imaLogin = require('./tools/ima-login.js');
+    } catch (e) {
+      throw new Error('未找到登录工具 tools/ima-login.js, 请先在仓库目录运行 node tools/ima-login.js login 扫码');
+    }
+    return this._imaLogin;
+  }
+
+  /* 按 Obsidian 链接口径找目标文件(匹配规则在 note-push.findLinkFile, 可单测);
+     文件列表每轮只取一次 */
+  pushLinkFile(target) {
+    if (!this._pushFiles) this._pushFiles = this.app.vault.getMarkdownFiles();
+    return notePush.findLinkFile(target, this._pushFiles);
+  }
+
+  /* 本地路径 -> ima 笔记编号: 推送记录优先, 其次拉取索引, 最后读 frontmatter */
+  async noteIdForPath(path) {
+    const st = this.settings.fileStates[path];
+    if (st && st.noteId) return String(st.noteId);
+    if (this._noteIndex) {
+      for (const [id, rec] of this._noteIndex.map) {
+        if (rec && rec.path === path) return String(id);
+      }
+    }
+    try {
+      const f = this.app.vault.getAbstractFileByPath(path);
+      if (!f) return '';
+      const raw = await vaultIO(this.app.vault.cachedRead(f), '读取 ' + path);
+      return noteIndexLib.frontmatterField(raw, noteIndexLib.FM_KEY) || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /* 先同步解析好本篇所有双链目标(parseInline 的 resolve 必须是同步函数) */
+  async preparePushLinks(markdown, selfPath) {
+    const map = new Map();
+    for (const target of notePush.wikilinkTargets(markdown)) {
+      const file = this.pushLinkFile(target);
+      if (!file || file.path === selfPath) continue;   /* 自引用保留原文: 目标编号尚未确定/指向自身无意义 */
+      const docId = await this.noteIdForPath(file.path);
+      if (!docId) continue;
+      map.set(target, { docId: docId, title: file.basename });
+    }
+    return map;
+  }
+
+  async pushLinkedNote(file, rawMd, body, hash, kbId, st, saveNow) {
+    const title = file.basename;
+    const existingId = (st && st.noteId)
+      || noteIndexLib.frontmatterField(rawMd, noteIndexLib.FM_KEY)
+      || '';
+    const map = await this.preparePushLinks(body, file.path);
+    const imaLogin = this.requireImaLogin();
+    let r;
+    try {
+      r = await notePush.pushNote({
+        call: (action, payload) => imaLogin.call(action, payload),
+        markdown: body,
+        title: title,
+        resolve: (t) => map.get(t) || null,
+        existing: existingId ? { docId: existingId } : null,
+        kbId: kbId || undefined
+      });
+    } catch (e) {
+      if (/NO_SESSION/.test(safeErrMsg(e)))
+        throw new Error('ima 登录会话缺失或过期, 请先运行 node tools/ima-login.js login 扫码');
+      throw e;
+    }
+    if (r.unresolved.length)
+      console.warn('[ima-push] 双链未解析(ima 侧无对应笔记, 保留为纯文本):', r.unresolved);
+    if (st && st.mediaId && !existingId)
+      console.warn('[ima-push] ' + file.path + ' 此前以 md 导入, 改为笔记后会新增一条同名笔记, 旧条目需手动删除');
+
+    this.settings.fileStates[file.path] = {
+      pushHash: hash,
+      kbId: kbId,
+      uploadedName: title + '.md',
+      mediaId: st && st.mediaId ? st.mediaId : '',
+      noteId: r.noteId,
+      syncedAt: Date.now()
+    };
+    if (this._noteIndex) this._noteIndex.set(r.noteId, { title: title, path: file.path });
+    if (saveNow) await this.saveSettings();
+    return { result: 'created', name: title };
+  }
+
   /* saveNow=false 时由批量调用方(processPushFiles)按检查点统一落盘;
      preHash: R-06 调用方(推送比对阶段)已按同一口径(stripFrontmatter 后正文)算好的 hash, 命中时跳过重复计算 */
   async pushFile(file, force, saveNow, preHash) {
@@ -1828,12 +1924,13 @@ class ImaPushPlugin extends Plugin {
     if (!this.inPushScope(file.path)) return { result: 'skipped' };
     const info = fileTypeInfo(file.name);
     if (!info) return { result: 'skipped' };   // 不认识的扩展名, 跳过
+    let rawMd = null;
     const h = info.media_type === MEDIA_TYPE_MD
       ? (typeof preHash === 'string' && preHash
           ? preHash
           : (await (async () => {
-              const raw = await vaultIO(this.app.vault.cachedRead(file), '读取 ' + file.name);
-              const body = stripFrontmatter(raw);
+              rawMd = await vaultIO(this.app.vault.cachedRead(file), '读取 ' + file.name);
+              const body = stripFrontmatter(rawMd);
               if (!body.trim()) return null;   // 空笔记 -> 跳过
               return hashStr(body);
             })()))
@@ -1849,6 +1946,14 @@ class ImaPushPlugin extends Plugin {
     if (!kbId) return { result: 'skipped' };   // 该文件未匹配到任何目标库(无映射且无默认库)
 
     if (!force && st && st.pushHash === h && st.kbId === kbId) return { result: 'skipped' };
+
+    /* 分流判据: 正文含 [[双链]] -> 内部笔记接口(add_doc/set_doc); 不含 -> 下方 import_doc 老路径不变 */
+    if (info.media_type === MEDIA_TYPE_MD) {
+      if (rawMd === null) rawMd = await vaultIO(this.app.vault.cachedRead(file), '读取 ' + file.name);
+      const body = stripFrontmatter(rawMd);
+      if (notePush.hasWikilinks(body))
+        return await this.pushLinkedNote(file, rawMd, body, h, kbId, st, saveNow);
+    }
 
     /* 1. 同名检查 + 候选名: A.ext, A(1).ext ... A(20).ext, 批量查一次, 取第一个空闲 */
     const candidates = buildNameCandidates(file.name, 20);
@@ -1912,6 +2017,7 @@ class ImaPushPlugin extends Plugin {
       this.panel.finish('上传失败：' + safeErrMsg(err), true);
       console.error('[ima-push]', err);
     } finally {
+      this._pushFiles = null;
       this.endRun();
     }
   }
@@ -2499,3 +2605,4 @@ class ImaPushSettingTab extends PluginSettingTab {
 }
 
 module.exports = ImaPushPlugin;
+

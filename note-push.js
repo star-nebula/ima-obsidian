@@ -322,10 +322,189 @@ function buildSetDocRequest(doc) {
 
 function buildAddDocRequest(doc) {
   const d = doc || {};
-  return {
+  const body = {
     doc_info: docInfo(d, true),
     is_guide_doc: false,
     words_num: Number(d.wordsNum || 0)
+  };
+  /* 客户端 convertAddDocRequest: 外层带知识库归属, 缺省则不落知识库(个人笔记) */
+  if (d.kbId) body.knowledge_base_id = String(d.kbId);
+  if (d.folderId) body.knowledge_folder_id = String(d.folderId);
+  return body;
+}
+
+/* ---------- 推送侧: [[双链]] -> inline_link 的真实写入 ---------- */
+
+/* 正文里有没有 Obsidian 双链; 有才走内部笔记接口, 没有保持 import_doc 老路径 */
+function hasWikilinks(markdown) {
+  return /\[\[[^\]\n]+?\]\]/.test(String(markdown == null ? '' : markdown));
+}
+
+/* 按 Obsidian 链接口径找目标文件: 先精确路径(带不带 .md), 再唯一同名 basename。
+   重名 basename 无法确定指向, 返回 null(由调用方降级为纯文本), 不猜。 */
+function findLinkFile(target, files) {
+  const t = String(target == null ? '' : target).trim();
+  if (!t) return null;
+  const list = files || [];
+  for (const f of list) {
+    if (f.path === t || f.path === t + '.md') return f;
+  }
+  const lower = t.toLowerCase();
+  const same = list.filter((f) => String(f.basename || '').toLowerCase() === lower);
+  return same.length === 1 ? same[0] : null;
+}
+
+/* 提取双链目标(去别名/标题/块引用), 保序去重; 用于上报未解析清单 */
+function wikilinkTargets(markdown) {
+  const src = String(markdown == null ? '' : markdown);
+  const out = [];
+  const seen = new Set();
+  const re = /\[\[([^\]\n]+?)\]\]/g;
+  let m;
+  while ((m = re.exec(src))) {
+    let inner = m[1];
+    const bar = inner.indexOf('|');
+    if (bar !== -1) inner = inner.slice(0, bar);
+    inner = inner.split('#')[0].split('^')[0].trim();
+    if (inner && !seen.has(inner)) {
+      seen.add(inner);
+      out.push(inner);
+    }
+  }
+  return out;
+}
+
+/* 字数按客户端口径近似: CJK 逐字 + 拉丁词/数字 */
+function countWords(markdown) {
+  const text = String(markdown == null ? '' : markdown);
+  const cjk = (text.match(/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+  const rest = text.replace(/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/g, ' ');
+  const latin = (rest.match(/[A-Za-z0-9_]+/g) || []).length;
+  return cjk + latin;
+}
+
+function cgiError(action, res) {
+  const code = res && res.code;
+  const msg = res && (res.msg || res.message);
+  const err = new Error(action + ' code=' + (code == null ? '?' : code) + (msg ? ' ' + msg : ''));
+  err.code = code;
+  return err;
+}
+
+function docResult(action, res, fallbackId) {
+  if (!res || res.code !== 0) throw cgiError(action, res);
+  const info = res.doc_info && res.doc_info.basic_info && res.doc_info.basic_info.basic_info;
+  return {
+    noteId: String(res.docid || (info && info.docid) || fallbackId || ''),
+    backendVersion: String((res.doc_ver && res.doc_ver.doc_ver)
+      || (res.doc_info && res.doc_info.basic_info && res.doc_info.basic_info.version) || '')
+  };
+}
+
+/* call(action, body) 由调用方注入(tools/ima-login.js 的 call), 便于单测假打 */
+async function fetchDoc(call, docId) {
+  const res = await call('get_doc', { docid: String(docId), op: OP_ALL });
+  if (!res || res.code !== 0) throw cgiError('get_doc', res);
+  const wrap = res.doc_info && res.doc_info.basic_info;
+  const info = (wrap && wrap.basic_info) || {};
+  const contentWrap = res.doc_info && res.doc_info.content_info && res.doc_info.content_info.content_info;
+  return {
+    docId: String(info.docid || docId),
+    backendVersion: String((res.doc_ver && res.doc_ver.doc_ver) || (wrap && wrap.version) || ''),
+    createTime: Number(info.create_time) || 0,
+    modifyTime: Number(info.modify_time) || 0,
+    title: info.title || '',
+    summary: info.summary || '',
+    content: (contentWrap && contentWrap.content) || ''
+  };
+}
+
+async function createDoc(call, doc) {
+  return docResult('add_doc', await call('add_doc', buildAddDocRequest(doc)), doc.docId);
+}
+
+async function updateDoc(call, doc) {
+  return docResult('set_doc', await call('set_doc', buildSetDocRequest(doc)), doc.docId);
+}
+
+/*
+  把一篇 markdown 推成 ima 笔记(正文里的 [[双链]] 落成 inline_link)。
+  opts:
+    call(action, body)  必填, 内部 CGI 调用器
+    markdown            必填(已剥 frontmatter)
+    title               笔记标题
+    resolve(target)     -> {docId,title} | null, 同步函数
+    existing            {docId} 存在则 set_doc, 否则 add_doc
+    kbId / folderId     可选, add_doc 的知识库归属
+  返回 { mode, noteId, backendVersion, content, citedDocIds, unresolved }
+*/
+async function pushNote(opts) {
+  const o = opts || {};
+  if (typeof o.call !== 'function') throw new Error('pushNote 需要 call(action, body)');
+  const markdown = String(o.markdown == null ? '' : o.markdown);
+  const resolve = typeof o.resolve === 'function' ? o.resolve : null;
+  if (!String(markdown).trim()) throw new Error('pushNote: 正文为空');
+
+  const content = markdownToFmt2(markdown, { resolve: resolve || undefined });
+  const citedDocIds = computeCitedDocIds(content);
+  const unresolved = wikilinkTargets(markdown).filter((t) => {
+    if (!resolve) return true;
+    try { return !resolve(t); } catch (e) { return true; }
+  });
+  const now = Date.now();
+  const base = {
+    title: String(o.title || ''),
+    content: content,
+    wordsNum: countWords(markdown),
+    kbId: o.kbId,
+    folderId: o.folderId,
+    folderName: o.folderName
+  };
+
+  if (o.existing && o.existing.docId) {
+    /* set_doc 整篇覆盖: 先读最新版拿 doc_ver 与创建时间, 正文按本地重写 */
+    let remote = null;
+    try {
+      remote = await fetchDoc(o.call, o.existing.docId);
+    } catch (e) {
+      /* 100006 = 远端已删除: 当作新笔记重建, 一次删除不该让推送永久卡死 */
+      if (e.code !== 100006) throw e;
+    }
+    if (remote) {
+      const saved = await updateDoc(o.call, Object.assign({}, base, {
+        docId: remote.docId,
+        createTime: remote.createTime || now,
+        modifyTime: now,
+        backendVersion: remote.backendVersion,
+        summary: remote.summary
+      }));
+      return {
+        mode: 'set',
+        noteId: saved.noteId,
+        backendVersion: saved.backendVersion,
+        content: content,
+        citedDocIds: citedDocIds,
+        unresolved: unresolved
+      };
+    }
+  }
+
+  const localId = 'local-' + (typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : now.toString(36) + Math.random().toString(36).slice(2, 8));
+  const made = await createDoc(o.call, Object.assign({}, base, {
+    docId: localId,
+    createTime: now,
+    modifyTime: now,
+    summary: ''
+  }));
+  return {
+    mode: 'add',
+    noteId: made.noteId,
+    backendVersion: made.backendVersion,
+    content: content,
+    citedDocIds: citedDocIds,
+    unresolved: unresolved
   };
 }
 
@@ -336,5 +515,13 @@ module.exports = {
   parseInline: parseInline,
   markdownToFmt2: markdownToFmt2,
   buildSetDocRequest: buildSetDocRequest,
-  buildAddDocRequest: buildAddDocRequest
+  buildAddDocRequest: buildAddDocRequest,
+  hasWikilinks: hasWikilinks,
+  findLinkFile: findLinkFile,
+  wikilinkTargets: wikilinkTargets,
+  countWords: countWords,
+  fetchDoc: fetchDoc,
+  createDoc: createDoc,
+  updateDoc: updateDoc,
+  pushNote: pushNote
 };

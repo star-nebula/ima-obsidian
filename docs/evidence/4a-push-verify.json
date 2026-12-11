@@ -1,0 +1,25 @@
+﻿{
+  "at": "2026-12-11T09:40+08:00",
+  "channel": "internal CGI add_doc / set_doc with ima-login session",
+  "add": {
+    "title": "IMA双链测试-4A接线",
+    "noteId": "7536967755519166",
+    "mode": "add",
+    "unresolved": [],
+    "inlineLinks": [
+      { "docId": "7536747403565698", "title": "IMA双链测试-目标笔记B", "mediaType": 11 },
+      { "docId": "7536786351870779", "title": "IMA双链测试-3B靶子", "mediaType": 11 }
+    ],
+    "citedCountBefore": { "7536747403565698": 4, "7536786351870779": 0 },
+    "citedCountAfter": { "7536747403565698": 5, "7536786351870779": 1 }
+  },
+  "set": {
+    "noteId": "7536967755519166",
+    "mode": "set",
+    "backendVersion": "1796953151852",
+    "inlineLinks": [
+      { "docId": "7536747403565698", "title": "IMA双链测试-目标笔记B", "mediaType": 11 }
+    ]
+  },
+  "shareUrl": "https://ima.qq.com/note/7536967755519166"
+}
