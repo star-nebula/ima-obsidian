@@ -1,0 +1,65 @@
+{
+  "docid": "7536786351870779",
+  "req_id": "1796952358307",
+  "doc_info": {
+    "basic_info": {
+      "basic_info": {
+        "category": "",
+        "content_size": 487,
+        "cover_image": "",
+        "cover_image_coskey": "",
+        "create_time": 1796909893428,
+        "docid": "7536786351870779",
+        "extend": {
+          "title_input": "2",
+          "water_mark": ""
+        },
+        "modify_time": 1796952358307,
+        "resource_size": 0,
+        "status": 0,
+        "summary": "原始正文：下面是一个引用节点。",
+        "summary_style": {},
+        "tags": [],
+        "title": "IMA双链测试-3B靶子"
+      },
+      "version": "1796909893428",
+      "lastsign_time": 0
+    },
+    "content_info": {
+      "content_info": {
+        "content": "<fmt2 JSON，完整节点见 IMA-INLINE-LINK-WRITE.md 第 4 节>",
+        "doctype": 0,
+        "extend": {}
+      },
+      "compress_type": 1
+    },
+    "resource_info": {
+      "resource_info": {
+        "res_size": {}
+      },
+      "lastsign_time": 0
+    },
+    "attach_info": {
+      "attach_info": []
+    },
+    "bilink_info": {
+      "cited_docids": [
+        "7536747403565698"
+      ]
+    }
+  },
+  "is_guide_doc": false,
+  "doc_ver": {
+    "doc_ver": "1796909893428"
+  },
+  "op": {
+    "op_basic": true,
+    "op_content": true,
+    "op_resource": true,
+    "op_attach": true,
+    "disable_cover": false,
+    "op_attach_detail": true
+  },
+  "operate_history": 0,
+  "words_num": 20
+}

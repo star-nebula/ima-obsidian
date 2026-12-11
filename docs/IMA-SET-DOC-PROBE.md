@@ -2,7 +2,7 @@
 
 问题：拿到登录态之后，能不能用内部 `set_doc` 往笔记里写入 `inline_link`（真引用）节点？
 
-**结论：不能。B-2 只解决了鉴权，没解决写入通道。**
+> **2026-12-11 更正：本结论作废。** 失败原因是请求体字段不对（`attach_info` 必须是数组、缺 `op` / `doc_ver` / `bilink_info`），不是通道不存在。`set_doc` 与 `add_doc` 均已实测 `code:0` 写入 `inline_link`，见 `docs/IMA-INLINE-LINK-WRITE.md`。以下内容保留为过程记录。
 
 登录态有效（`get_doc_sig` 返回 `code:0`），但 `set_doc` 对**任何我们能拿到的 docid**都返回 `100001 set doc_info docid is unvalid`；`get_doc` 对**任何已知笔记 id**都返回 `100006 GetDoc doc is delete`，包括用户自己建的笔记。
 
