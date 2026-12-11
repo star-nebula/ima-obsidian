@@ -1611,7 +1611,12 @@ class ImaPushPlugin extends Plugin {
      缓存随 saveSettings() 与 runPush 结束失效, 保证用户改规则后下次即生效 */
   pushTargets() {
     if (!this._pushTargets) {
-      this._pushTargets = this.pushRules().map(r => ({ dirs: this.ruleDirs(r), kbId: r.kbId, kbName: r.kbName }));
+      this._pushTargets = this.pushRules().map(r => ({
+        dirs: this.ruleDirs(r),
+        kbId: r.kbId,
+        kbName: r.kbName,
+        error: (this._kbRuleResolution && this._kbRuleResolution.get(r) && this._kbRuleResolution.get(r).error) || ''
+      }));
     }
     return this._pushTargets;
   }
@@ -1621,9 +1626,129 @@ class ImaPushPlugin extends Plugin {
      属"静默生效且用户不可控"。现移除兜底: 未命中规则即无目标(该文件不上传), 行为显式。 */
   resolvePushKb(filePath) {
     for (const t of this.pushTargets()) {
-      if (this.pathInDirs(filePath, t.dirs)) return { kbId: t.kbId, kbName: t.kbName };
+      if (this.pathInDirs(filePath, t.dirs)) return { kbId: t.kbId, kbName: t.kbName, error: t.error || '' };
     }
-    return { kbId: '', kbName: '' };
+    return { kbId: '', kbName: '', error: '' };
+  }
+
+  /* ---------- 4I: 知识库 id 路由归一 ----------
+     同一份库名在两套认证通道下可能是两套 id: 扫码会话用纯数字 id, OpenAPI 用 ima_kb_ 前缀。
+     规则/设置页/推送/挂库必须只认当前通道的 id; 旧 id 只允许按库名唯一匹配迁移一次。 */
+  kbRouteLabel(route) {
+    if (route === 'session') return '扫码会话';
+    if (route === 'openapi') return 'OpenAPI';
+    return '当前登录通道';
+  }
+
+  async listRouteKbs(opts) {
+    const route = this.authRoute();
+    if (route === 'session') return await this.listSessionKbs(opts);
+    if (route === 'openapi') return await this.api.listAddableKBs();
+    return [];
+  }
+
+  /* 设置页只从这里取列表: 会话优先时绝不先请求 OpenAPI, 避免同名双 id 混进下拉框 */
+  async loadKbListForRoute(opts) {
+    const route = this.authRoute();
+    if (route === 'none') {
+      const gate = this.authGate('syncAll');
+      const e = new Error(gate.message);
+      e.code = 'NO_AUTH';
+      throw e;
+    }
+    const list = await this.listRouteKbs(opts);
+    return { route: route, list: Array.isArray(list) ? list : [] };
+  }
+
+  matchKbInRoute(kb, list, route) {
+    const id = String((kb && kb.id) || '');
+    const name = String((kb && kb.name) || '');
+    const arr = Array.isArray(list) ? list : [];
+    const byId = arr.find((k) => String(k.id) === id);
+    if (byId) return { id: String(byId.id), name: byId.name || String(byId.id), matchedBy: 'id', error: '' };
+    /* id 不在当前通道列表时只按名称唯一匹配; 同名多个不猜, 交回用户重新选 */
+    if (name) {
+      const same = arr.filter((k) => (k.name || '') === name);
+      if (same.length === 1)
+        return { id: String(same[0].id), name: same[0].name || name, matchedBy: 'name', error: '' };
+      if (same.length > 1)
+        return {
+          id: '', name: name, matchedBy: '',
+          error: '同名知识库「' + name + '」在当前' + this.kbRouteLabel(route) + '中有 ' + same.length + ' 个，无法自动归一，请重新选择目标库'
+        };
+    }
+    return {
+      id: '', name: name, matchedBy: '',
+      error: '知识库「' + (name || id || '未命名') + '」不在当前' + this.kbRouteLabel(route) + '列表中，请重新选择目标库'
+    };
+  }
+
+  kbRuleFingerprint(r) {
+    return JSON.stringify([r.kbId || '', r.kbName || '', r.kbIds || [], r.kbNames || []]);
+  }
+
+  /* 读取/推送前调用一次: 把每条规则的 kbId/kbIds 改写成当前通道 id。
+     名称唯一匹配才改; 匹配不到保留旧 id 并记错误, 推送时按文件报错, 不静默换库。 */
+  async normalizeKbRouting(opts) {
+    const o = opts || {};
+    if (!o.force && this._kbRoutingReady && this._kbRouteState)
+      return { route: this._kbRouteState.route, list: this._kbRouteState.list, changed: false, resolution: this._kbRuleResolution };
+    const route = o.route || this.authRoute();
+    if (route === 'none') {
+      this._kbRouteState = { route: route, list: [] };
+      this._kbRoutingReady = true;
+      this._kbRuleResolution = new Map();
+      return { route: route, list: [], changed: false, resolution: this._kbRuleResolution };
+    }
+    const list = Array.isArray(o.list) ? o.list : await this.listRouteKbs({ fresh: o.fresh });
+    this._kbRouteState = { route: route, list: list };
+    this._kbRoutingReady = true;
+    const resolution = new Map();
+    let changed = false;
+    for (const r of this.getRules()) {
+      if (!r) continue;
+      const entries = this.ruleKbs(r);
+      if (!entries.length) continue;
+      const resolved = entries.map((k) => {
+        const m = this.matchKbInRoute(k, list, route);
+        return m.id
+          ? { id: String(m.id), name: m.name || String(m.id), error: '' }
+          : { id: k.id, name: k.name, error: m.error };
+      });
+      const firstErr = resolved.find((x) => x.error);
+      resolution.set(r, { entries: resolved, error: firstErr ? firstErr.error : '' });
+      const before = this.kbRuleFingerprint(r);
+      this.setRuleKbs(r, resolved.map((x) => ({ id: x.id, name: x.name })), r.direction !== 'pull');
+      if (before !== this.kbRuleFingerprint(r)) changed = true;
+    }
+    this._kbRuleResolution = resolution;
+    /* 即使 id 没变, 解析错误也可能变化; 缓存必须重建才能把错误带到 pushTargets */
+    this._pushTargets = null;
+    if (changed && o.persist !== false) {
+      await this.saveSettings();
+    }
+    return { route: route, list: list, changed: changed, resolution: resolution };
+  }
+
+  /* 任何写入(含 add_doc)之前确认库 id 属于当前通道; 旧通道 id 不得继续下发 */
+  async ensureKbInRoute(kbId) {
+    const route = this.authRoute();
+    if (route === 'none') {
+      const gate = this.authGate('pushAll');
+      const e = new Error(gate.message);
+      e.code = 'NO_SESSION';
+      throw e;
+    }
+    let state = this._kbRouteState;
+    if (!this._kbRoutingReady || !state || state.route !== route) {
+      await this.normalizeKbRouting({ force: true });
+      state = this._kbRouteState;
+    }
+    const id = String(kbId || '');
+    if (!state || !state.list.some((k) => String(k.id) === id)) {
+      throw new Error('知识库 id 与当前' + this.kbRouteLabel(route) + '不匹配（' + id + '），请重新选择目标库');
+    }
+    return true;
   }
 
   /* ---------- 推送入口 (R-04: pushAll 与 pushRulesOnly 收敛为 runPush 单一核心) ----------
@@ -1654,6 +1779,11 @@ class ImaPushPlugin extends Plugin {
     const o = Object.assign({ force: false, full: false, compare: false }, opts || {});
     const stats = { total: 0, created: 0, renamed: 0, skipped: 0, failed: 0, conflict: 0 };
     const errors = [];
+    /* 4I: 每轮重新取当前通道的知识库列表, 不沿用上一轮/设置页的缓存 */
+    this._kbRoutingReady = false;
+    this._kbRouteState = null;
+    this._kbRuleResolution = null;
+    this._pushTargets = null;
     try {
       /* 上传范围 = 各 push 规则勾选的目录(前缀匹配); full 模式无规则时回落旧白名单 */
       let files;
@@ -1770,6 +1900,9 @@ class ImaPushPlugin extends Plugin {
     } finally {
       this._pushTargets = null;   /* INFO-1: 一轮结束释放缓存, 下轮重新读取最新规则 */
       this._pushFiles = null; /* 推送侧双链目标文件列表同理: 文件增删/改名后下轮重扫 */
+      this._kbRoutingReady = false;
+      this._kbRouteState = null;
+      this._kbRuleResolution = null;
     }
   }
 
@@ -1788,6 +1921,10 @@ class ImaPushPlugin extends Plugin {
         else if (r.result === 'created') stats.created++;
         else if (r.result === 'conflict') { stats.conflict++; stats.created++; }
         else if (r.result === 'renamed') stats.renamed++;
+        else if (r.result === 'failed') {
+          stats.failed++;
+          errors.push(file.path + ' — ' + (r.error || '上传失败'));
+        }
         else stats.failed++;
         /* 性能: 批量任务内存累计 fileStates, 每 20 个文件落盘一次检查点,
            避免上千文件每次全量序列化 data.json(含 fileStates 全量) */
@@ -2153,9 +2290,27 @@ class ImaPushPlugin extends Plugin {
     /* 每轮拉取重新校验索引缓存, 让「文件被改名/移动」在本轮就生效 */
     this._noteIndex = null;
     try {
+      /* 4I: 拉取源库同样只认当前通道 id; 旧 id 按名称唯一匹配迁移, 匹配不到就明确报错 */
+      try {
+        const norm = await this.normalizeKbRouting({ force: true });
+        plan = (plan || []).map((kb) => {
+          const m = this.matchKbInRoute(kb, norm.list, norm.route);
+          return Object.assign({}, kb, {
+            kbId: m.id || kb.kbId,
+            kbName: m.name || kb.kbName,
+            kbError: m.error || ''
+          });
+        });
+      } catch (e) {
+        errors.push('知识库路由归一失败 — ' + safeErrMsg(e));
+      }
       /* 逐库拉取条目列表, 汇总后统一处理 */
       const entries = [];
       for (const kb of plan) {
+        if (kb.kbError) {
+          errors.push('[' + (kb.kbName || '源库') + '] ' + kb.kbError);
+          continue;
+        }
         try {
           const lst = await this.listKbEntries(kb.kbId);
           lst.forEach(x => entries.push({ mediaId: x.mediaId, title: x.title, mediaType: x.mediaType, folderPath: x.folderPath || '', kbName: kb.kbName, dir: kb.dir }));
@@ -2185,6 +2340,10 @@ class ImaPushPlugin extends Plugin {
       if (o.full) console.error('[ima-push] pull:', e);
       errors.push('异常中断 — ' + safeErrMsg(e));
       await this.recordRun('pull', stats, errors, batch);
+    } finally {
+      this._kbRoutingReady = false;
+      this._kbRouteState = null;
+      this._kbRuleResolution = null;
     }
   }
 
@@ -2294,8 +2453,8 @@ class ImaPushPlugin extends Plugin {
   }
 
   /* 会话下的知识库列表: 无 OpenAPI 凭据时, 规则/推送就靠它拿到可以写入的库 id */
-  async listSessionKbs() {
-    if (this._sessionKbs) return this._sessionKbs;
+  async listSessionKbs(opts) {
+    if (this._sessionKbs && !(opts && opts.fresh)) return this._sessionKbs;
     const j = await this.imaCgiPath('/cgi-bin/knowledge_tab_reader/get_addable_knowledge_base_list', {
       limit: 50, cursor: '', mediaType: 11, supportTypes: [1, 2, 3, 4]
     });
@@ -2371,10 +2530,21 @@ class ImaPushPlugin extends Plugin {
     throw e;
   }
 
-  /* 笔记 id -> 知识库条目(add_knowledge)。note 先由 add_doc 落成笔记, 再挂库;
-     失败只记警告: 笔记本身已经存在, 不该因此把推送判失败 */
+  /* 笔记 id -> 知识库条目(add_knowledge)。note 先由 add_doc 落成笔记, 再挂库。
+     4I: 返回 {ok, code, msg}; 调用方必须检查, 不能把「已建孤儿笔记」报成上传成功。 */
   async attachNoteToKb(noteId, kbId) {
-    if (!noteId || !kbId) return false;
+    if (!noteId || !kbId) return { ok: false, code: 'BAD_ARGS', msg: '缺少笔记 id 或知识库 id' };
+    if (this.authRoute() !== 'session')
+      return { ok: false, code: 'ROUTE', msg: '挂入库需要扫码会话登录' };
+    let list;
+    const state = this._kbRouteState;
+    if (state && state.route === 'session') list = state.list;
+    else {
+      try { list = await this.listSessionKbs(); }
+      catch (e) { return { ok: false, code: 'KB_LIST_FAILED', msg: safeErrMsg(e) }; }
+    }
+    if (!(list || []).some((k) => String(k.id) === String(kbId)))
+      return { ok: false, code: 'KB_NOT_IN_ROUTE', msg: '知识库 id 与当前扫码会话不匹配（' + kbId + '），请重新选择目标库' };
     try {
       const j = await this.imaCgiPath('/cgi-bin/knowledge_tab_writer/add_knowledge', {
         media_type: 11,
@@ -2383,12 +2553,12 @@ class ImaPushPlugin extends Plugin {
       });
       if (!j || j.code !== 0) {
         console.warn('[ima-push] 笔记 ' + noteId + ' 加入知识库 ' + kbId + ' 失败:', j && j.code, j && j.msg);
-        return false;
+        return { ok: false, code: (j && j.code != null) ? j.code : 'NO_CODE', msg: (j && j.msg) || 'add_knowledge 未返回成功' };
       }
-      return true;
+      return { ok: true, code: 0, msg: '' };
     } catch (e) {
       console.warn('[ima-push] 笔记 ' + noteId + ' 加入知识库 ' + kbId + ' 出错:', e && e.message);
-      return false;
+      return { ok: false, code: 'EXCEPTION', msg: safeErrMsg(e) };
     }
   }
 
@@ -2503,8 +2673,40 @@ class ImaPushPlugin extends Plugin {
     if (st && st.mediaId && !existingId)
       console.warn('[ima-push] ' + file.path + ' 此前以 md 导入, 改为笔记后会新增一条同名笔记, 旧条目需手动删除');
 
-    /* 新建的笔记默认在 IMA 笔记空间; 选了目标库就顺手挂进去(失败不改判推送结果) */
-    if (r.mode === 'add' && kbId) await this.attachNoteToKb(r.noteId, kbId);
+    /* 新建的笔记默认在 IMA 笔记空间; 选了目标库就挂进去。
+       4I: 挂库失败必须如实计失败, 但保留 noteId, 下次不会重复建孤儿。
+       上次挂库失败的条目(kbAttached=false)即使内容没变也重试挂库;
+       旧通道 fileState 的 kbId 与当前归一后 kbId 不一致时, 即使已有 noteId 也要重挂。 */
+    const oldKbId = st && st.kbId ? String(st.kbId) : '';
+    const kbRouteChanged = !!oldKbId && oldKbId !== String(kbId);
+    const needAttach = !!kbId && (r.mode === 'add' || r.mode === 'conflict'
+      || !!(st && st.kbAttached === false) || kbRouteChanged);
+    if (needAttach) {
+      const attach = await this.attachNoteToKb(r.noteId, kbId);
+      if (!attach.ok) {
+        const kbLabel = ((this._kbRouteState && this._kbRouteState.list) || [])
+          .find((k) => String(k.id) === String(kbId));
+        const kbName = (kbLabel && kbLabel.name) || String(kbId);
+        const error = '笔记已建但未挂入库（知识库「' + kbName + '」：' +
+          (attach.msg || ('code ' + attach.code)) + '）';
+        this.settings.fileStates[file.path] = {
+          pushHash: hash,
+          kbId: kbId,
+          uploadedName: title + '.md',
+          mediaId: st && st.mediaId ? st.mediaId : '',
+          noteId: r.noteId,
+          kbAttached: false,
+          kbAttachError: error,
+          syncedAt: Date.now()
+        };
+        if (this._noteIndex) this._noteIndex.set(r.noteId, { title: title, path: file.path });
+        if (saveNow) await this.saveSettings();
+        console.warn('[ima-push] ' + file.path + ': ' + error);
+        /* 批量推送和单篇推送都从这里走: 直接提示用户; pushCurrent 见 notified 后不再重复弹 */
+        new Notice('知识库同步：' + error, 10000);
+        return { result: 'failed', name: title, noteId: r.noteId, error: error, notified: true };
+      }
+    }
 
     this.settings.fileStates[file.path] = {
       pushHash: hash,
@@ -2512,6 +2714,9 @@ class ImaPushPlugin extends Plugin {
       uploadedName: title + '.md',
       mediaId: st && st.mediaId ? st.mediaId : '',
       noteId: r.noteId,
+      /* 旧记录没有 kbAttached 标记时保持未知, 不把「没验证过」写成已挂库;
+         新建/冲突另存/上次失败重试成功才明确写 true */
+      kbAttached: needAttach ? true : (st && st.kbAttached),
       syncedAt: Date.now()
     };
     if (this._noteIndex) this._noteIndex.set(r.noteId, { title: title, path: file.path });
@@ -2534,6 +2739,8 @@ class ImaPushPlugin extends Plugin {
       console.warn('[ima-push] 跳过文件类条目（需要 OpenAPI 凭据）: ' + file.path);
       return { result: 'skipped' };
     }
+    /* 4I: 第一次进入推送前把规则归一成当前通道 id; 批量时只做一次 */
+    if (!this._kbRoutingReady) await this.normalizeKbRouting();
     let rawMd = null;
     const h = info.media_type === MEDIA_TYPE_MD
       ? (typeof preHash === 'string' && preHash
@@ -2552,19 +2759,29 @@ class ImaPushPlugin extends Plugin {
         throw new Error('超出 IMA 大小上限 ' + Math.round(limit / MB) + 'MB');
     }
     const st = this.settings.fileStates[file.path];
-    let kbId = this.resolvePushKb(file.path).kbId;
+    const kbRes = this.resolvePushKb(file.path);
+    if (kbRes.error) throw new Error(kbRes.error);
+    let kbId = kbRes.kbId;
     /* 无同步规则只放行用户显式「Push 当前笔记」+ 已扫码登录的情况（普通笔记也可以），
         目标库取会话列表的第一个可写库(通常是「我的知识库」);
         批量/定时同步永远不放行, 保持「未命中规则不上传」的原判据 */
     if (!kbId) {
       if (!this._sessionDefaultPush || info.media_type !== MEDIA_TYPE_MD) return { result: 'skipped' };
       if (route !== 'session') return { result: 'skipped' };
-      const kbs = await this.listSessionKbs();
+      const state = this._kbRouteState;
+      const kbs = state && state.route === 'session' ? state.list : await this.listSessionKbs();
       if (!kbs.length) throw new Error('这个 IMA 账号下没有可写入的知识库，请先在 IMA 里建一个');
-      kbId = kbs[0].id;
+      let pick = this._sessionDefaultPushKb;
+      if (!pick || !pick.id || !kbs.some((k) => String(k.id) === String(pick.id))) pick = kbs[0];
+      kbId = pick.id;
+      /* 无规则推送不能无声: 明确告诉用户会落到哪个库 */
+      if (!this._sessionDefaultPushKb)
+        new Notice('知识库同步：当前笔记不在同步规则内，将上传到「' + (pick.name || pick.id) + '」', 6000);
     }
 
-    if (!force && st && st.pushHash === h && st.kbId === kbId) return { result: 'skipped' };
+    await this.ensureKbInRoute(kbId);
+    /* 上次挂库失败(kbAttached=false)的条目不能因内容没变而跳过, 否则永远停在孤儿状态 */
+    if (!force && st && st.pushHash === h && st.kbId === kbId && st.kbAttached !== false) return { result: 'skipped' };
 
     /* 分流: 会话模式一律走内部笔记接口(add_doc/set_doc)，普通笔记也落成 fmt2 纯文本；
        OpenAPI 模式保留 import_doc 老路径，含 [[双链]] 时只能退化成纯文本。 */
@@ -2639,6 +2856,21 @@ class ImaPushPlugin extends Plugin {
        只有 OpenAPI 兜底时仍要求命中规则。 */
     if (!inScope && gate.route !== 'session') { new Notice('知识库同步：当前笔记不在任何同步规则的目录里'); return; }
     if (this.running) { this.busyNotice(); return; }
+    this._kbRoutingReady = false;
+    this._kbRouteState = null;
+    this._kbRuleResolution = null;
+    this._pushTargets = null;
+    this._sessionDefaultPushKb = null;
+    /* 4I: 无规则推送不再无声落到 listSessionKbs()[0]; 先取库名并明确告知用户 */
+    if (!inScope) {
+      let kbs;
+      try { kbs = await this.listSessionKbs(); }
+      catch (e) { new Notice('知识库同步：无法读取知识库列表（' + safeErrMsg(e) + '）'); return; }
+      if (!kbs.length) { new Notice('知识库同步：这个 IMA 账号下没有可写入的知识库，请先在 IMA 里建一个'); return; }
+      const pick = kbs[0];
+      this._sessionDefaultPushKb = { id: pick.id, name: pick.name || pick.id };
+      new Notice('知识库同步：当前笔记不在同步规则内，将上传到「' + (pick.name || pick.id) + '」', 6000);
+    }
     this.beginRun('上传当前笔记');
     this.panel.start(1, '上传中');
     try {
@@ -2648,12 +2880,22 @@ class ImaPushPlugin extends Plugin {
       this.panel.update(1, 1, file.name);
       if (r.result === 'skipped')
         this.panel.finish(inScope ? '内容没变，已跳过' : '当前笔记没有变化，已跳过', false);
+      else if (r.result === 'failed') {
+        const msg = r.error || '上传失败';
+        this.panel.finish('上传失败：' + msg, true);
+        /* 挂库失败已在 pushNoteViaSession 里弹过带库名的 Notice, 避免同一失败弹两次 */
+        if (!r.notified) new Notice('知识库同步：' + msg, 8000);
+      }
       else this.panel.finish('已上传为「' + r.name + '」', false);
     } catch (err) {
       this.panel.finish('上传失败：' + safeErrMsg(err), true);
       console.error('[ima-push]', err);
     } finally {
       this._sessionDefaultPush = false;
+      this._sessionDefaultPushKb = null;
+      this._kbRoutingReady = false;
+      this._kbRouteState = null;
+      this._kbRuleResolution = null;
       this._pushFiles = null;
       this.endRun();
     }
@@ -2976,33 +3218,44 @@ class ImaQrLoginModal extends Modal {
 }
 
 class ImaPushSettingTab extends PluginSettingTab {
-  constructor(app, plugin) { super(app, plugin); this.plugin = plugin; this.kbList = null; this._kbTried = false; }
+  constructor(app, plugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+    this.kbList = null;
+    this._kbTried = false;
+    this._lastRoute = null;
+  }
 
   async display() {
     const { containerEl } = this;
+    /* 4I: 当前认证路由变了就清空旧列表, 不让 OpenAPI 的 ima_kb_ 与会话 id 在同一页混用 */
+    const route = this.plugin.authRoute();
+    if (this._lastRoute !== route) {
+      this._lastRoute = route;
+      this.kbList = null;
+      this._kbTried = false;
+    }
     /* 扫码成功/退出登录后会话状态会变；清掉一次性的知识库预载标记，
        设置页下一次重绘立刻按新状态取列表，不用等用户手动重开设置页。 */
     const sessState = imaSession.status(this.plugin.settings.imaSession);
     if (this._lastSessState !== sessState) {
       this._lastSessState = sessState;
       this._kbTried = false;
-      if (!(this.plugin.settings.clientId && this.plugin.settings.apiKey)) this.kbList = null;
+      this.kbList = null;
     }
     /* N-7: 先渲染 UI, 再后台拉知识库列表 —— 旧版在此 await, 弱网时设置页白屏最长 30s。
        现改为: 立刻渲染完整界面, 后台拉完再重渲染一次补上下拉选项;
        只自动预载一次(_kbTried), 失败不再重试(点「测试连接/刷新」仍可手动触发) */
-    if (!this.kbList && !this._kbTried && this.plugin.settings.clientId && this.plugin.settings.apiKey) {
+    if (!this.kbList && !this._kbTried && route !== 'none') {
       this._kbTried = true;
-      this.plugin.api.listAddableKBs()
-        .then(list => { this.kbList = list || []; this.display(); })
-        .catch(() => { /* 静默: 凭据无效时列表为空, 点「测试连接」会给出明确报错 */ });
-    }
-    /* 只有扫码会话时: 知识库列表从会话接口取, 否则规则表里的库下拉是空的, 用户没法选目标库 */
-    else if (!this.kbList && !this._kbTried && this.plugin.settings.imaSession) {
-      this._kbTried = true;
-      this.plugin.listSessionKbs()
-        .then(list => { if (list && list.length) { this.kbList = list; this.display(); } })
-        .catch(() => { /* 静默: 会话过期时由上方登录行给出提示 */ });
+      /* 会话优先: 只调 listSessionKbs, 不先碰 OpenAPI, 避免同名同 id 两套库混排 */
+      this.plugin.loadKbListForRoute()
+        .then((res) => {
+          this.kbList = res.list || [];
+          return this.plugin.normalizeKbRouting({ list: this.kbList, route: res.route, persist: true }).catch(() => null);
+        })
+        .then(() => { this.display(); })
+        .catch(() => { /* 静默: 凭据/会话无效时由登录行或「测试连接」给出明确报错 */ });
     }
     containerEl.empty();
     containerEl.createEl('h2', { text: 'IMA 知识库同步设置（Obsidian ↔ IMA 双向）' });
@@ -3047,13 +3300,15 @@ class ImaPushSettingTab extends PluginSettingTab {
           .onChange(async v => { this.plugin.settings.apiKey = v.trim(); await this.plugin.saveSettings(); });
       });
 
-    new Setting(containerEl).setName('测试连接').setDesc('验证凭据并顺带拉取知识库列表').addButton(b => b
+    new Setting(containerEl).setName('测试连接').setDesc('按当前登录通道验证账号并拉取知识库列表').addButton(b => b
       .setButtonText('测试')
       .onClick(async () => {
         b.setDisabled(true);
         try {
-          this.kbList = await this.plugin.api.testConnection();
-          new Notice('连接成功，已连接到知识库');
+          const res = await this.plugin.loadKbListForRoute({ fresh: true });
+          this.kbList = res.list;
+          await this.plugin.normalizeKbRouting({ list: this.kbList, route: res.route, persist: true });
+          new Notice('连接成功：当前' + this.plugin.kbRouteLabel(res.route) + '有 ' + this.kbList.length + ' 个知识库');
           this.display();
         } catch (e) {
           new Notice('连接失败：' + safeErrMsg(e));
@@ -3061,13 +3316,15 @@ class ImaPushSettingTab extends PluginSettingTab {
         b.setDisabled(false);
       }));
 
-    new Setting(containerEl).setName('刷新知识库列表').setDesc('一键拉取当前 Key 有写入权限的全部 IMA 知识库，供上方「测试连接」及下方两个知识库下拉框共用；首次配置或新建知识库后点一次即可').addButton(b => b
+    new Setting(containerEl).setName('刷新知识库列表').setDesc('从当前登录通道重新拉取可写入的 IMA 知识库，供下方知识库下拉框共用；首次配置或新建知识库后点一次即可').addButton(b => b
       .setButtonText('刷新')
       .onClick(async () => {
         b.setDisabled(true);
         try {
-          this.kbList = await this.plugin.api.listAddableKBs();
-          new Notice('知识库列表已刷新');
+          const res = await this.plugin.loadKbListForRoute({ fresh: true });
+          this.kbList = res.list;
+          const norm = await this.plugin.normalizeKbRouting({ list: this.kbList, route: res.route, persist: true });
+          new Notice(norm.changed ? '知识库列表已刷新：规则里的旧库 id 已按名称归一到当前通道' : '知识库列表已刷新');
           this.display();
         } catch (e) {
           new Notice('拉取失败：' + safeErrMsg(e));
