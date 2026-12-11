@@ -109,6 +109,7 @@ function main() {
   const modules = collectModules(ENTRY);
   const bundle = render(modules);
   const outFile = path.join(DIST, 'main.js');
+  const lf = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
 
   if (check) {
     const current = fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : '';
@@ -119,7 +120,7 @@ function main() {
     for (const f of COPY_FILES) {
       const a = path.join(ROOT, f);
       const b = path.join(DIST, f);
-      if (!fs.existsSync(b) || fs.readFileSync(a, 'utf8') !== fs.readFileSync(b, 'utf8')) {
+      if (!fs.existsSync(b) || lf(a) !== lf(b)) {
         console.error('dist/' + f + ' 与仓库根不一致, 请运行 node tools/build.js');
         process.exit(1);
       }
@@ -131,7 +132,7 @@ function main() {
   fs.mkdirSync(DIST, { recursive: true });
   fs.writeFileSync(outFile, bundle, 'utf8');
   for (const f of COPY_FILES) {
-    fs.copyFileSync(path.join(ROOT, f), path.join(DIST, f));
+    fs.writeFileSync(path.join(DIST, f), lf(path.join(ROOT, f)), 'utf8');
   }
   console.log('已生成 dist/main.js: ' + modules.size + ' 个模块, ' + Buffer.byteLength(bundle) + ' 字节');
   console.log('模块: ' + [...modules.keys()].sort().join(', '));

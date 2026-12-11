@@ -71,14 +71,9 @@ test('发布包: dist 与源码一致, 三件套齐全', () => {
   for (const f of ['main.js', 'manifest.json', 'versions.json']) {
     assert.ok(fs.existsSync(path.join(DIST, f)), '缺少 dist/' + f);
   }
-  assert.strictEqual(
-    fs.readFileSync(path.join(DIST, 'manifest.json'), 'utf8'),
-    fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8')
-  );
-  assert.strictEqual(
-    fs.readFileSync(path.join(DIST, 'versions.json'), 'utf8'),
-    fs.readFileSync(path.join(ROOT, 'versions.json'), 'utf8')
-  );
+  const lf = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
+  assert.strictEqual(lf(path.join(DIST, 'manifest.json')), lf(path.join(ROOT, 'manifest.json')));
+  assert.strictEqual(lf(path.join(DIST, 'versions.json')), lf(path.join(ROOT, 'versions.json')));
 });
 
 test('发布包: 打包进来的模块数与依赖清单一致', () => {
