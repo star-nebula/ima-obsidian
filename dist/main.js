@@ -31,6 +31,67 @@ function __require(from, spec) {
   return mod.exports;
 }
 
+__defs["auth-gate.js"] = function (module, exports, require) {
+'use strict';
+
+/*
+  统一认证闸门（4F）：四个入口共用一条判定，避免各入口各写一套凭据检查。
+  会话优先，OpenAPI 只在没有可用会话时兜底；两层都没有时，提示必须指向扫码登录。
+  纯函数，不读磁盘、不发请求，供插件调用与单测直接 require。
+*/
+
+const imaSession = require('./ima-session.js');
+
+const SETTINGS_PATH = '设置 → IMA 知识库同步 → 扫码登录';
+
+const ENTRY_LABELS = {
+  pushAll: '上传',
+  syncAll: '双向同步',
+  pullAll: 'Pull from IMA',
+  pushCurrent: 'Push current note',
+  pushRules: '同步（上传）',
+  pullRules: '同步（拉取）',
+  timer: '定时同步'
+};
+
+function scanHint(state) {
+  return state === 'expired'
+    ? 'IMA 登录已过期，请到 ' + SETTINGS_PATH + ' 重新扫码'
+    : '尚未登录 IMA，请到 ' + SETTINGS_PATH + ' 扫码登录';
+}
+
+/* entry: 'pushAll' | 'syncAll' | 'pullAll' | 'pushCurrent' 等
+   返回 { ok, route, state, message }；route 为 session / openapi / none。 */
+function gate(entry, session, hasApi, now) {
+  const state = imaSession.status(session, now);
+  const route = imaSession.chooseAuth(state, !!hasApi);
+  if (route !== 'none') return { ok: true, route: route, state: state, message: '' };
+  const label = ENTRY_LABELS[entry] || '同步';
+  const fallback = hasApi ? '' : '（也可以在设置里填 Client ID / API Key 作为兜底）';
+  return {
+    ok: false,
+    route: 'none',
+    state: state,
+    message: label + '：' + scanHint(state) + fallback
+  };
+}
+
+/* 笔记写入通道：会话能直接写 fmt2（含/不含双链），OpenAPI 只能走 import_doc 纯文本导入。 */
+function mdWriteRoute(route) {
+  if (route === 'session') return 'session';
+  if (route === 'openapi') return 'import';
+  return 'none';
+}
+
+module.exports = {
+  SETTINGS_PATH: SETTINGS_PATH,
+  ENTRY_LABELS: ENTRY_LABELS,
+  scanHint: scanHint,
+  gate: gate,
+  mdWriteRoute: mdWriteRoute
+};
+};
+
 __defs["ima-session.js"] = function (module, exports, require) {
 'use strict';
 
@@ -355,6 +416,7 @@ const noteIndexLib = require('./note-index.js');
 const notePull = require('./note-pull.js');
 const notePush = require('./note-push.js');
 const imaSession = require('./ima-session.js');
+const authGate = require('./auth-gate.js');
 
 const BASE = 'https://ima.qq.com';
 const TIMEOUT_MS = 30000;
@@ -1273,10 +1335,16 @@ class ImaPushPlugin extends Plugin {
 
   /* 运行中拦截统一提示: 带上已运行时长与当前阶段, 便于分辨"正常在跑"与"卡住了" */
   busyNotice() {
+    /* 用户再次触发时顺手做一次卡死判定: 已超过自动释放阈值且无活动,
+       直接释放并让用户重试, 不必去命令面板找 Force unlock。 */
+    if (this.running && this.runIdleMs() >= RUN_STALL_AUTO_MS) {
+      void this.forceUnlock('自动: 无活动超过 ' + Math.round(RUN_STALL_AUTO_MS / 60000) + ' 分钟');
+      return;
+    }
     const where = [this.runPhase, this.runItem].filter(Boolean).join(' ');
     new Notice('知识库同步：上一次任务还没结束（已运行 ' + this.runElapsed()
       + (where ? '，当前：' + where : '') + '）。请等右下角汇总提示；若长时间无变化，'
-      + '可在命令面板执行「Force unlock 强制解锁」', 8000);
+      + '看门狗会在 ' + Math.round(RUN_STALL_AUTO_MS / 60000) + ' 分钟无活动后自动释放运行锁', 8000);
   }
 
   /* 强制释放运行锁: 卡死时的唯一出口; 已落盘数据与已下载文件不受影响 */
@@ -1318,7 +1386,7 @@ class ImaPushPlugin extends Plugin {
       this._stallWarned = true;
       console.warn('[ima-push] 运行看门狗: 已 ' + mins + ' 分钟无进展, 阶段=' + where);
       new Notice('知识库同步：任务已 ' + mins + ' 分钟没有进展（当前：' + where
-        + '），可能卡住了 —— 可在命令面板执行「Force unlock 强制解锁」', 10000);
+        + '）。看门狗会在 ' + Math.round(RUN_STALL_AUTO_MS / 60000) + ' 分钟无活动后自动释放运行锁', 10000);
     }
   }
 
@@ -1564,7 +1632,8 @@ class ImaPushPlugin extends Plugin {
   async pushAll(force, batch) {
     if (this.running) { this.busyNotice(); return; }
     if (this.settings.enablePush === false) { new Notice('知识库同步：上传方向已被开关关闭，如需上传请在设置里开启'); return; }
-    if (!this.settings.clientId || !this.settings.apiKey) { new Notice('知识库同步：请先在设置里填 Client ID / API Key'); return; }
+    const gate = this.authGate('pushAll');
+    if (!gate.ok) { new Notice(gate.message); return; }
     const prules = this.pushRules();
     if (!prules.length) {
       new Notice('知识库同步：请先在「同步规则」里添加上传规则（目录 → 知识库）'); return;
@@ -1608,7 +1677,9 @@ class ImaPushPlugin extends Plugin {
       /* 比对阶段: 本地 hash 比对 + 服务端存在性校验, 先于上传; 状态栏显式标「比对中」 */
       const forceSet = new Set();
       const preHashes = new Map();   /* R-06: 比对阶段算好的 path->hash 传给 pushFile, 同一 md 文件只算一遍 */
-      if (o.compare && !o.force) {
+      /* 会话模式没有 OpenAPI 的 check_repeated_names；只做本地 hash 比对，
+         避免无凭据时每轮都发一次注定失败的 OpenAPI 请求。 */
+      if (o.compare && !o.force && this.authRoute() !== 'session') {
         this.panel.start(resolvable.length, '比对中');
         let cmpDone = 0;
         try {
@@ -1736,7 +1807,8 @@ class ImaPushPlugin extends Plugin {
     const doPush = this.settings.enablePush !== false;
     const doPull = this.settings.enablePull !== false;
     if (!doPush && !doPull) { new Notice('知识库同步：上传和拉取开关都已关闭，请到设置里至少开启一个方向'); return; }
-    if (!this.settings.clientId || !this.settings.apiKey) { new Notice('知识库同步：请先在设置里填 Client ID / API Key'); return; }
+    const gate = this.authGate('syncAll');
+    if (!gate.ok) { new Notice(gate.message); return; }
 
     /* 可执行的规则行: 目录和知识库都选好了, 且该方向没被开关关掉 */
     const rows = this.getRules().filter(r => {
@@ -1767,9 +1839,10 @@ class ImaPushPlugin extends Plugin {
   async runRuleTimers(today, hhmm) {
     const rules = this.getRules().filter(r => r && this.normTime(r.time) && (r.direction === 'pull' ? this.ruleKbs(r).length : r.kbId));
     if (!rules.length) return false;
-    /* 凭据缺失: 行级定时照常"接管"本轮 tick 但跳过执行, 避免空跑 API 制造 failed 运行记录 (与 syncAll 同口径) */
-    if (!this.settings.clientId || !this.settings.apiKey) {
-      console.log('[ima-push] 行级定时跳过: 未配置 Client ID / API Key');
+    /* 未登录: 行级定时照常"接管"本轮 tick 但跳过执行, 避免空跑 API 制造 failed 运行记录 (与 syncAll 同口径) */
+    const gate = this.authGate('timer');
+    if (!gate.ok) {
+      console.log('[ima-push] 行级定时跳过: ' + gate.message);
       return true;
     }
     const due = [];
@@ -1807,7 +1880,8 @@ class ImaPushPlugin extends Plugin {
   async pushRulesOnly(rules, batch, deferFinish, locked) {
     if (!locked) {
       if (this.running) { this.busyNotice(); return; }
-      if (!this.settings.clientId || !this.settings.apiKey) return;
+      const gate = this.authGate('pushRules');
+      if (!gate.ok) { new Notice(gate.message); return; }
       this.beginRun('上传');
     }
     try {
@@ -1821,7 +1895,8 @@ class ImaPushPlugin extends Plugin {
   async pullRulesOnly(rules, batch, deferFinish, locked) {
     if (!locked) {
       if (this.running) { this.busyNotice(); return; }
-      if (!this.settings.clientId || !this.settings.apiKey) return;
+      const gate = this.authGate('pullRules');
+      if (!gate.ok) { new Notice(gate.message); return; }
       this.beginRun('拉取');
     }
     const plan = [];
@@ -1891,7 +1966,17 @@ class ImaPushPlugin extends Plugin {
   /* 核心拉取循环: 目录创建 + 逐条目下载/比对/落地 (pullAll 与 pullRulesOnly 共用) */
   async processPullEntries(entries, stats, errors) {
     /* 文件仍按原白名单; 笔记(media_type 11)走单独的 fmt2 通道, 不改白名单本身 */
-    const pullable = entries.filter(x => PULLABLE_TYPES.has(x.mediaType) || noteIndexLib.isNoteEntry(x));
+    const route = this.authRoute();
+    const pullable = entries.filter(x => noteIndexLib.isNoteEntry(x)
+      || (route !== 'session' && PULLABLE_TYPES.has(x.mediaType)));
+    /* 会话模式没有文件下载通道（get_media_info 是 OpenAPI 能力）：文件类条目明确跳过，
+       不让它们把整轮拉取判成失败；OpenAPI 仅在未登录时兜底完整文件拉取。 */
+    if (route === 'session') {
+      const fileCount = entries.filter(x => !noteIndexLib.isNoteEntry(x) && PULLABLE_TYPES.has(x.mediaType)).length;
+      if (fileCount) {
+        console.warn('[ima-push] 会话模式跳过 ' + fileCount + ' 个文件类条目（下载文件需要 OpenAPI 凭据）');
+      }
+    }
     stats.total = pullable.length;
     if (!pullable.length) return;   /* 由调用方处理留痕与提示 */
     this.panel.start(pullable.length, '拉取中');
@@ -1958,8 +2043,11 @@ class ImaPushPlugin extends Plugin {
             onIndex: (id, rec) => { this._noteIndex.set(id, rec); noteIndexDirty = true; }
           }, e, targetPath);
           if (r.unresolved && r.unresolved.length) {
-            r.unresolved.forEach(u => errors.push(targetPath + ' — 引用目标《' + (u.title || '?') + '》docId ' +
-              (u.docId || '?') + ' 不在本地 vault，已写入悬空链'));
+            /* 链接没解析到本地目标不等于拉取失败：笔记本身已落地，按设置写成可点击的
+               悬空 wikilink。仅留日志，不把整轮面板判红。 */
+            r.unresolved.forEach(u => console.warn('[ima-push] 拉取链接未解析: ' + targetPath + ' -> 《' +
+              (u.title || '?') + '》docId ' + (u.docId || '?') + '，已按「' +
+              (this.settings.noteMissing || 'wikilink') + '」策略写入'));
           }
           if (r.result === 'same') { stats.same++; continue; }
           if (r.result === 'conflict') {
@@ -2030,7 +2118,8 @@ class ImaPushPlugin extends Plugin {
   async pullAll(batch) {
     if (this.running) { this.busyNotice(); return; }
     if (this.settings.enablePull === false) { new Notice('知识库同步：拉取方向已被开关关闭，如需拉取请在设置里开启'); return; }
-    if (!this.settings.clientId || !this.settings.apiKey) { new Notice('IMA Pull：请先在设置里填 Client ID / API Key'); return; }
+    const gate = this.authGate('pullAll');
+    if (!gate.ok) { new Notice(gate.message); return; }
     /* 拉取源 = 规则表 pull 行; 无规则时回落旧配置 pullKbList + pullDir */
     let plan;   /* [{kbId, kbName, dir}] */
     const rules = this.pullRules();
@@ -2068,7 +2157,7 @@ class ImaPushPlugin extends Plugin {
       const entries = [];
       for (const kb of plan) {
         try {
-          const lst = await this.api.listKnowledge(kb.kbId);
+          const lst = await this.listKbEntries(kb.kbId);
           lst.forEach(x => entries.push({ mediaId: x.mediaId, title: x.title, mediaType: x.mediaType, folderPath: x.folderPath || '', kbName: kb.kbName, dir: kb.dir }));
         } catch (err) {
           errors.push('[' + kb.kbName + '] 列表获取失败 — ' + safeErrMsg(err));
@@ -2135,21 +2224,24 @@ class ImaPushPlugin extends Plugin {
     try { await this.saveSettings(); } catch (e) { console.error('[ima-push] 运行记录落盘失败', e); }
   }
 
-  /* ---------- 推送侧: [[双链]] -> inline_link (内部 CGI) ----------
-     仅当正文含 [[双链]] 时启用; 其余笔记仍走 import_doc 老路径, 行为不变。
+  /* ---------- 推送侧: 会话笔记通道 (内部 CGI) ----------
+     已扫码登录时所有 Markdown 都走 add_doc/set_doc：普通笔记落成 fmt2 纯文本，
+     含 [[双链]] 的笔记把链接落成 inline_link。无会话时才退回 OpenAPI import_doc。
      双链目标必须是 ima 侧已有笔记(本地有 ima_note_id 或曾推送过), 否则保留原文纯文本。 */
   /* ---------- 认证: 扫码会话优先 (2026-12-11 / 4E) ----------
      内联引用只能走内部 CGI, 而 CGI 只认扫码会话; OpenAPI 仅作无会话时的老路径。
      会话存在 data.json, 启动时后台续期, 过期时给明确的重扫提示。 */
   imaRequest(url, opts) {
     const o = opts || {};
-    return requestUrl({
+    /* 4F: 会话 CGI 也必须有超时。旧实现直接 await requestUrl，网络挂住时
+       运行锁会永久停在 running（看门狗要等 45 分钟无活动才释放）。 */
+    return withTimeout(requestUrl({
       url: url,
       method: o.method || 'GET',
       headers: o.headers || {},
       body: o.body,
       throw: false
-    }).then((r) => ({
+    }), 'IMA 会话请求').then((r) => ({
       status: r.status,
       text: async () => r.text,
       json: async () => { try { return JSON.parse(r.text); } catch (e) { return {}; } },
@@ -2159,6 +2251,17 @@ class ImaPushPlugin extends Plugin {
 
   sessionState() {
     return imaSession.status(this.settings.imaSession);
+  }
+
+  /* 4F: 所有入口共用的认证判定。会话优先，OpenAPI 仅在无可用会话时兜底。
+     入口层只负责把 message 弹给用户，不再各自判断 clientId / apiKey。 */
+  authGate(entry) {
+    return authGate.gate(entry, this.settings.imaSession,
+      !!(this.settings.clientId && this.settings.apiKey));
+  }
+
+  authRoute() {
+    return this.authGate('syncAll').route;
   }
 
   /* 需要时自动续期; 续期结果立刻落盘, 不把新 token 只留在内存 */
@@ -2205,6 +2308,67 @@ class ImaPushPlugin extends Plugin {
       .filter((k) => k.id);
     this._sessionKbs = list;
     return list;
+  }
+
+  /* 会话侧列知识库条目：与 OpenAPI listKnowledge 同形返回
+     { mediaId, title, mediaType, folderPath }。内部接口 limit 必须 <= 50，
+     传 100 会返回 code 51；文件夹要带 folder_id 递归下钻。 */
+  async listSessionKnowledge(kbId) {
+    const list = [];
+    const visited = new Set();
+    const MAX_DEPTH = 8;
+    const MAX_ENTRIES = 2000;
+    const walk = async (folderId, folderPath, depth) => {
+      if (depth > MAX_DEPTH || list.length >= MAX_ENTRIES) return;
+      const subFolders = [];
+      let cursor = '';
+      for (let i = 0; i < 40; i++) {
+        if (list.length >= MAX_ENTRIES) break;
+        const body = { knowledge_base_id: String(kbId), limit: 50, cursor: cursor };
+        if (folderId) body.folder_id = folderId;
+        const j = await this.imaCgiPath('/cgi-bin/knowledge_tab_reader/get_knowledge_list', body);
+        if (!j || j.code !== 0) {
+          const e = new Error('拉取知识库条目失败：' + ((j && j.msg) || ('code ' + (j && j.code))));
+          e.code = 'KB_LIST_FAILED';
+          throw e;
+        }
+        const infos = j.knowledge_list || [];
+        for (const x of infos) {
+          if (list.length >= MAX_ENTRIES) break;
+          if (x.media_type === 99) {
+            const id = (x.folder_info && x.folder_info.folder_id) || x.media_id;
+            const title = x.title || (x.folder_info && x.folder_info.name) || '';
+            if (id && !visited.has(id)) {
+              visited.add(id);
+              subFolders.push({ id: id, path: folderPath ? folderPath + '/' + title : title });
+            }
+            continue;
+          }
+          list.push({
+            mediaId: x.media_id,
+            title: x.title,
+            mediaType: x.media_type,
+            folderPath: folderPath || ''
+          });
+        }
+        if (j.is_end || !j.next_cursor || infos.length === 0) break;
+        cursor = j.next_cursor;
+      }
+      for (const f of subFolders) await walk(f.id, f.path, depth + 1);
+    };
+    await walk('', '', 0);
+    return list;
+  }
+
+  /* 拉取列表统一路由：有会话走内部接口，否则走 OpenAPI。 */
+  async listKbEntries(kbId) {
+    const route = this.authRoute();
+    if (route === 'session') return this.listSessionKnowledge(kbId);
+    if (route === 'openapi') return this.api.listKnowledge(kbId);
+    const gate = this.authGate('pullAll');
+    const e = new Error(gate.message);
+    e.code = 'NO_SESSION';
+    throw e;
   }
 
   /* 笔记 id -> 知识库条目(add_knowledge)。note 先由 add_doc 落成笔记, 再挂库;
@@ -2305,7 +2469,7 @@ class ImaPushPlugin extends Plugin {
     return map;
   }
 
-  async pushLinkedNote(file, rawMd, body, hash, kbId, st, saveNow) {
+  async pushNoteViaSession(file, rawMd, body, hash, kbId, st, saveNow) {
     const title = file.basename;
     const existingId = (st && st.noteId)
       || noteIndexLib.frontmatterField(rawMd, noteIndexLib.FM_KEY)
@@ -2363,6 +2527,13 @@ class ImaPushPlugin extends Plugin {
     if (!inScope && !this._sessionDefaultPush) return { result: 'skipped' };
     const info = fileTypeInfo(file.name);
     if (!info) return { result: 'skipped' };   // 不认识的扩展名, 跳过
+    const route = this.authRoute();
+    /* 会话只有笔记通道，没有 create_media / COS 上传；文件类条目需要 OpenAPI 凭据。
+       4F 会话优先：已扫码登录时文件类跳过，OpenAPI 仅在未登录时兜底。 */
+    if (info.media_type !== MEDIA_TYPE_MD && route !== 'openapi') {
+      console.warn('[ima-push] 跳过文件类条目（需要 OpenAPI 凭据）: ' + file.path);
+      return { result: 'skipped' };
+    }
     let rawMd = null;
     const h = info.media_type === MEDIA_TYPE_MD
       ? (typeof preHash === 'string' && preHash
@@ -2382,14 +2553,12 @@ class ImaPushPlugin extends Plugin {
     }
     const st = this.settings.fileStates[file.path];
     let kbId = this.resolvePushKb(file.path).kbId;
-    /* 无同步规则只放行一种情况: 用户显式「Push 当前笔记」+ 已扫码登录 + 正文含 [[双链]]
-       目标库取会话列表的第一个可写库(通常是「我的知识库」);
-       批量/定时同步永远不放行, 保持「未命中规则不上传」的原判据 */
+    /* 无同步规则只放行用户显式「Push 当前笔记」+ 已扫码登录的情况（普通笔记也可以），
+        目标库取会话列表的第一个可写库(通常是「我的知识库」);
+        批量/定时同步永远不放行, 保持「未命中规则不上传」的原判据 */
     if (!kbId) {
       if (!this._sessionDefaultPush || info.media_type !== MEDIA_TYPE_MD) return { result: 'skipped' };
-      if (rawMd === null) rawMd = await vaultIO(this.app.vault.cachedRead(file), '读取 ' + file.name);
-      if (!notePush.hasWikilinks(stripFrontmatter(rawMd))) return { result: 'skipped' };
-      if (!this.settings.imaSession) return { result: 'skipped' };
+      if (route !== 'session') return { result: 'skipped' };
       const kbs = await this.listSessionKbs();
       if (!kbs.length) throw new Error('这个 IMA 账号下没有可写入的知识库，请先在 IMA 里建一个');
       kbId = kbs[0].id;
@@ -2397,22 +2566,22 @@ class ImaPushPlugin extends Plugin {
 
     if (!force && st && st.pushHash === h && st.kbId === kbId) return { result: 'skipped' };
 
-    /* 分流判据: 正文含 [[双链]] -> 内部笔记接口(add_doc/set_doc); 不含 -> 下方 import_doc 老路径不变 */
+    /* 分流: 会话模式一律走内部笔记接口(add_doc/set_doc)，普通笔记也落成 fmt2 纯文本；
+       OpenAPI 模式保留 import_doc 老路径，含 [[双链]] 时只能退化成纯文本。 */
     if (info.media_type === MEDIA_TYPE_MD) {
       if (rawMd === null) rawMd = await vaultIO(this.app.vault.cachedRead(file), '读取 ' + file.name);
       const body = stripFrontmatter(rawMd);
-      if (notePush.hasWikilinks(body)) {
-        const route = imaSession.chooseAuth(this.sessionState(), !!(this.settings.clientId && this.settings.apiKey));
-        if (route === 'session')
-          return await this.pushLinkedNote(file, rawMd, body, h, kbId, st, saveNow);
-        if (route === 'none') {
-          const e = new Error('这篇笔记含 [[双链]]，需要先在 设置 → IMA 知识库同步 → 扫码登录');
-          e.code = 'NO_SESSION';
-          throw e;
-        }
-        /* 有 OpenAPI 但没有会话: 退回 import_doc 纯文本, 双链会退化成文字 */
-        console.warn('[ima-push] 无扫码会话，' + file.path + ' 的双链将按纯文本导入（import_doc）');
+      const write = authGate.mdWriteRoute(route);
+      if (write === 'session')
+        return await this.pushNoteViaSession(file, rawMd, body, h, kbId, st, saveNow);
+      if (write === 'none') {
+        const g = this.authGate('pushAll');
+        const e = new Error(g.message);
+        e.code = 'NO_SESSION';
+        throw e;
       }
+      if (notePush.hasWikilinks(body))
+        console.warn('[ima-push] 无扫码会话，' + file.path + ' 的双链将按纯文本导入（import_doc）');
     }
 
     /* 1. 同名检查 + 候选名: A.ext, A(1).ext ... A(20).ext, 批量查一次, 取第一个空闲 */
@@ -2463,9 +2632,12 @@ class ImaPushPlugin extends Plugin {
     const file = this.app.workspace.getActiveFile();
     if (!file) { new Notice('知识库同步：当前没有打开的笔记'); return; }
     if (this.settings.enablePush === false) { new Notice('知识库同步：上传方向已被开关关闭，如需上传请在设置里开启'); return; }
+    const gate = this.authGate('pushCurrent');
+    if (!gate.ok) { new Notice(gate.message); return; }
     const inScope = this.inPushScope(file.path);
-    /* 扫码会话下允许零规则推送: 含 [[双链]] 的笔记写进 IMA 默认空间, 否则仍按原提示拒绝 */
-    if (!inScope && !this.settings.imaSession) { new Notice('知识库同步：当前笔记不在任何同步规则的目录里'); return; }
+    /* 扫码会话下允许零规则推送: 普通笔记/双链笔记都写进默认知识库；
+       只有 OpenAPI 兜底时仍要求命中规则。 */
+    if (!inScope && gate.route !== 'session') { new Notice('知识库同步：当前笔记不在任何同步规则的目录里'); return; }
     if (this.running) { this.busyNotice(); return; }
     this.beginRun('上传当前笔记');
     this.panel.start(1, '上传中');
@@ -2475,7 +2647,7 @@ class ImaPushPlugin extends Plugin {
       const r = await this.pushFile(file, false, true);
       this.panel.update(1, 1, file.name);
       if (r.result === 'skipped')
-        this.panel.finish(inScope ? '内容没变，已跳过' : '当前笔记不含 [[双链]]，且没有同步规则指向它，未上传', false);
+        this.panel.finish(inScope ? '内容没变，已跳过' : '当前笔记没有变化，已跳过', false);
       else this.panel.finish('已上传为「' + r.name + '」', false);
     } catch (err) {
       this.panel.finish('上传失败：' + safeErrMsg(err), true);
@@ -2783,10 +2955,13 @@ class ImaQrLoginModal extends Modal {
       if (this.closed || mine !== this.attempt) return;
       this.plugin.settings.imaSession = s;
       await this.plugin.saveSettings();
-      new Notice('IMA 登录成功');
-      /* 登完要让设置页立刻从「未登录」翻成已登录态, 否则用户以为没生效 */
+      this.plugin._sessionKbs = null;
+      /* 弹窗先翻成「已登录」，设置页同步重绘；1.2 秒后自动关闭，不需要用户手关 */
+      status.setText('登录成功：已登录 IMA');
       if (typeof this.onLogin === 'function') this.onLogin();
-      this.close();
+      new Notice('IMA 登录成功');
+      if (this._closeTimer) clearTimeout(this._closeTimer);
+      this._closeTimer = setTimeout(() => this.close(), 1200);
     } catch (e) {
       if (this.closed || mine !== this.attempt) return;
       status.setText('登录失败：' + safeErrMsg(e));
@@ -2795,6 +2970,7 @@ class ImaQrLoginModal extends Modal {
 
   onClose() {
     this.closed = true;
+    if (this._closeTimer) clearTimeout(this._closeTimer);
     this.contentEl.empty();
   }
 }
@@ -2804,6 +2980,14 @@ class ImaPushSettingTab extends PluginSettingTab {
 
   async display() {
     const { containerEl } = this;
+    /* 扫码成功/退出登录后会话状态会变；清掉一次性的知识库预载标记，
+       设置页下一次重绘立刻按新状态取列表，不用等用户手动重开设置页。 */
+    const sessState = imaSession.status(this.plugin.settings.imaSession);
+    if (this._lastSessState !== sessState) {
+      this._lastSessState = sessState;
+      this._kbTried = false;
+      if (!(this.plugin.settings.clientId && this.plugin.settings.apiKey)) this.kbList = null;
+    }
     /* N-7: 先渲染 UI, 再后台拉知识库列表 —— 旧版在此 await, 弱网时设置页白屏最长 30s。
        现改为: 立刻渲染完整界面, 后台拉完再重渲染一次补上下拉选项;
        只自动预载一次(_kbTried), 失败不再重试(点「测试连接/刷新」仍可手动触发) */
@@ -2841,6 +3025,7 @@ class ImaPushSettingTab extends PluginSettingTab {
         .setButtonText('退出登录')
         .onClick(async () => {
           this.plugin.settings.imaSession = null;
+          this.plugin._sessionKbs = null;
           await this.plugin.saveSettings();
           new Notice('已退出 IMA 登录');
           this.display();
@@ -3198,11 +3383,15 @@ function frontmatterField(text, key) {
   return null;
 }
 
-/* knowledge 列表的 media_id: note_<uid>_<noteId>；noteId 取最后一段 */
+/* knowledge 列表的 media_id 有两种:
+   note_<uid>_<noteId> 与 note_cls1_<32位hex>_<noteId>（新笔记）。
+   noteId 永远是最后一个下划线段；只接受纯数字，避免把 markdown_/folder_ 误判成笔记。 */
 function noteIdFromMediaId(mediaId) {
   const s = String(mediaId == null ? '' : mediaId);
-  const m = s.match(/^note_[^_]+_(.+)$/);
-  return m ? m[1] : '';
+  if (!s.startsWith('note_')) return '';
+  const parts = s.split('_');
+  const last = parts[parts.length - 1] || '';
+  return /^\d+$/.test(last) ? last : '';
 }
 
 function isNoteEntry(entry) {

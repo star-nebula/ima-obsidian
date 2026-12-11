@@ -80,6 +80,7 @@ test('发布包: 打包进来的模块数与依赖清单一致', () => {
   const src = fs.readFileSync(BUNDLE, 'utf8');
   const names = [...src.matchAll(/__defs\["([^"]+)"\] = function/g)].map((m) => m[1]).sort();
   assert.deepStrictEqual(names, [
+    'auth-gate.js',
     'ima-session.js',
     'main.js',
     'note-index.js',
