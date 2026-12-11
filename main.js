@@ -1283,7 +1283,7 @@ class ImaPushPlugin extends Plugin {
      opts.compare : 执行服务端存在性校验(远端已删→自动重传); 逐行调用保持原行为不比对 */
   async runPush(rules, batch, deferFinish, opts) {
     const o = Object.assign({ force: false, full: false, compare: false }, opts || {});
-    const stats = { total: 0, created: 0, renamed: 0, skipped: 0, failed: 0 };
+    const stats = { total: 0, created: 0, renamed: 0, skipped: 0, failed: 0, conflict: 0 };
     const errors = [];
     try {
       /* 上传范围 = 各 push 规则勾选的目录(前缀匹配); full 模式无规则时回落旧白名单 */
@@ -1372,6 +1372,7 @@ class ImaPushPlugin extends Plugin {
           created: stats.created,
           renamed: stats.renamed,
           skipped: stats.skipped,
+          conflict: stats.conflict,
           failed: stats.failed,
           errors: errors.slice(0, 20).map(redactText)
         };
@@ -1381,8 +1382,10 @@ class ImaPushPlugin extends Plugin {
       await this.recordRun('push', stats, errors, batch);
 
       const msg = o.full
-        ? '完成：新增 ' + stats.created + ' / 换名 ' + stats.renamed + ' / 跳过 ' + stats.skipped + ' / 失败 ' + stats.failed
-        : '同步完成（上传）：新增 ' + stats.created + ' / 跳过 ' + stats.skipped + ' / 失败 ' + stats.failed;
+        ? '完成：新增 ' + stats.created + ' / 换名 ' + stats.renamed + ' / 跳过 ' + stats.skipped + ' / 失败 ' + stats.failed +
+          (stats.conflict ? '（其中冲突另存 ' + stats.conflict + ' 篇，原笔记未动）' : '')
+        : '同步完成（上传）：新增 ' + stats.created + ' / 跳过 ' + stats.skipped + ' / 失败 ' + stats.failed +
+          (stats.conflict ? ' / 冲突另存 ' + stats.conflict : '');
       if (!deferFinish) this.panel.finish(msg, errors.length > 0);
       if (o.full) {
         if (errors.length) console.warn('[ima-push] failures:', errors.map(redactText));
@@ -1412,6 +1415,7 @@ class ImaPushPlugin extends Plugin {
         this.panel.update(done, resolvable.length, file.name);
         if (r.result === 'skipped') stats.skipped++;
         else if (r.result === 'created') stats.created++;
+        else if (r.result === 'conflict') { stats.conflict++; stats.created++; }
         else if (r.result === 'renamed') stats.renamed++;
         else stats.failed++;
         /* 性能: 批量任务内存累计 fileStates, 每 20 个文件落盘一次检查点,
@@ -1838,6 +1842,13 @@ class ImaPushPlugin extends Plugin {
     return this._imaLogin;
   }
 
+  /* 冲突防护记录: docId -> 上次推送读回的正文指纹, 存 %LOCALAPPDATA%\ima-obsidian
+     (与 session.json 同目录, 不进仓、不进 vault); 记录缺失按冲突处理 */
+  pushGuard() {
+    if (!this._pushGuard) this._pushGuard = new (require('./push-records.js').PushRecords)();
+    return this._pushGuard;
+  }
+
   /* 按 Obsidian 链接口径找目标文件(匹配规则在 note-push.findLinkFile, 可单测);
      文件列表每轮只取一次 */
   pushLinkFile(target) {
@@ -1892,7 +1903,8 @@ class ImaPushPlugin extends Plugin {
         title: title,
         resolve: (t) => map.get(t) || null,
         existing: existingId ? { docId: existingId } : null,
-        kbId: kbId || undefined
+        kbId: kbId || undefined,
+        guard: this.pushGuard()
       });
     } catch (e) {
       if (/NO_SESSION/.test(safeErrMsg(e)))
@@ -1901,6 +1913,12 @@ class ImaPushPlugin extends Plugin {
     }
     if (r.unresolved.length)
       console.warn('[ima-push] 双链未解析(ima 侧无对应笔记, 保留为纯文本):', r.unresolved);
+    if (r.mode === 'conflict')
+      console.warn('[ima-push] 冲突: ima 侧改过《' + title + '》, 原笔记 ' + r.originalNoteId +
+        ' 一字未动, 本地内容另存为《' + r.title + '》(' + r.noteId + '); 原因 ' + r.reason +
+        (r.error ? ' — ' + r.error : ''));
+    if (r.recordError)
+      console.warn('[ima-push] 冲突防护记录写入失败, 下次推送会按冲突处理:', r.recordError);
     if (st && st.mediaId && !existingId)
       console.warn('[ima-push] ' + file.path + ' 此前以 md 导入, 改为笔记后会新增一条同名笔记, 旧条目需手动删除');
 
@@ -1914,7 +1932,7 @@ class ImaPushPlugin extends Plugin {
     };
     if (this._noteIndex) this._noteIndex.set(r.noteId, { title: title, path: file.path });
     if (saveNow) await this.saveSettings();
-    return { result: 'created', name: title };
+    return { result: r.mode === 'conflict' ? 'conflict' : 'created', name: title };
   }
 
   /* saveNow=false 时由批量调用方(processPushFiles)按检查点统一落盘;

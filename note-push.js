@@ -8,6 +8,7 @@
   （来源：ima.copilot 本地扩展 assets/ima-background.ts.js）。
 */
 
+const crypto = require('crypto');
 const { toInlineLinkNode } = require('./note-link');
 
 const MEDIA_TYPE_NOTE = 11;
@@ -391,6 +392,25 @@ function cgiError(action, res) {
   return err;
 }
 
+/* ---------- 冲突防护: 正文指纹 ----------
+   同一篇笔记在 ima 侧被改过时, 再推送会整篇覆盖 —— 所以每次写完都读回一次,
+   把读回的 fmt2 做规范化 JSON 后算 sha256 当"上次推送正文"的指纹。
+   键序不影响结果(递归排序), 数组顺序保持原样(节点顺序本身就是内容)。 */
+function stableStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';
+  const keys = Object.keys(value).sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';
+}
+
+function canonicalDocHash(content) {
+  let obj = content;
+  if (typeof content === 'string') {
+    try { obj = JSON.parse(content); } catch (e) { obj = content; }
+  }
+  return crypto.createHash('sha256').update(stableStringify(obj == null ? '' : obj)).digest('hex');
+}
+
 function docResult(action, res, fallbackId) {
   if (!res || res.code !== 0) throw cgiError(action, res);
   const info = res.doc_info && res.doc_info.basic_info && res.doc_info.basic_info.basic_info;
@@ -436,8 +456,33 @@ async function updateDoc(call, doc) {
     resolve(target)     -> {docId,title} | null, 同步函数
     existing            {docId} 存在则 set_doc, 否则 add_doc
     kbId / folderId     可选, add_doc 的知识库归属
-  返回 { mode, noteId, backendVersion, content, citedDocIds, unresolved }
+    guard               可选, 冲突防护记录(生产用 push-records.js 注入):
+                          get(docId) -> {hash} | null
+                          put(docId, {hash, at, modifyTime})
+                          drop(docId)
+                          nextConflictTitle(sourceDocId, baseTitle) -> string
+                        不传 = 不做冲突判断(旧行为, 只为兼容既有调用与单测)
+  返回 { mode: 'add'|'set'|'conflict', noteId, ... }
+    conflict 时原笔记不动, noteId 指向新存的【冲突笔记】, reason 说明原因
 */
+function makeLocalId(now) {
+  return 'local-' + (typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : now.toString(36) + Math.random().toString(36).slice(2, 8));
+}
+
+/* 写完立刻读回一次, 记下的既是"我推上去的内容", 也是下次比对的基准 */
+async function readBackRecord(call, noteId, localContent) {
+  const at = new Date().toISOString();
+  try {
+    const rb = await fetchDoc(call, noteId);
+    return { hash: canonicalDocHash(rb.content), modifyTime: rb.modifyTime, at: at, verified: true };
+  } catch (e) {
+    /* 读回失败不推翻已经成功的写入: 记本地指纹, 下次比对必然不一致 -> 走冲突分支(安全侧) */
+    return { hash: canonicalDocHash(localContent), modifyTime: 0, at: at, verified: false };
+  }
+}
+
 async function pushNote(opts) {
   const o = opts || {};
   if (typeof o.call !== 'function') throw new Error('pushNote 需要 call(action, body)');
@@ -452,6 +497,7 @@ async function pushNote(opts) {
     try { return !resolve(t); } catch (e) { return true; }
   });
   const now = Date.now();
+  const guard = o.guard || null;
   const base = {
     title: String(o.title || ''),
     content: content,
@@ -460,16 +506,68 @@ async function pushNote(opts) {
     folderId: o.folderId,
     folderName: o.folderName
   };
+  /* 记录写失败不拦推送(正文已经上去了), 但要把错误带回调用方留痕 */
+  const rememberRecord = async (noteId, rec) => {
+    if (!guard || typeof guard.put !== 'function') return '';
+    try { await guard.put(noteId, rec); return ''; } catch (e) { return String((e && e.message) || e); }
+  };
 
   if (o.existing && o.existing.docId) {
+    const existingId = String(o.existing.docId);
     /* set_doc 整篇覆盖: 先读最新版拿 doc_ver 与创建时间, 正文按本地重写 */
     let remote = null;
+    let fetchErr = null;
     try {
-      remote = await fetchDoc(o.call, o.existing.docId);
+      remote = await fetchDoc(o.call, existingId);
     } catch (e) {
       /* 100006 = 远端已删除: 当作新笔记重建, 一次删除不该让推送永久卡死 */
-      if (e.code !== 100006) throw e;
+      if (e.code !== 100006) {
+        if (!guard) throw e;
+        fetchErr = e;
+      } else {
+        try { if (guard && typeof guard.drop === 'function') await guard.drop(existingId); } catch (x) { /* 旧记录清不掉不影响重建 */ }
+      }
     }
+
+    if (guard) {
+      let reason = '';
+      if (fetchErr) reason = 'fetch_failed';
+      else if (remote) {
+        let rec = null;
+        try { rec = await guard.get(remote.docId); } catch (e) { rec = null; }   /* 记录读失败 = 无记录 */
+        if (!rec) reason = 'no_record';
+        else if (String(rec.hash) !== canonicalDocHash(remote.content)) reason = 'remote_changed';
+      }
+      if (reason) {
+        /* 冲突: 原笔记一个字不动, 本地内容另存一篇【冲突笔记】 */
+        const ctitle = typeof guard.nextConflictTitle === 'function'
+          ? await guard.nextConflictTitle(existingId, base.title)
+          : base.title + '-冲突';
+        const made = await createDoc(o.call, Object.assign({}, base, {
+          title: ctitle,
+          docId: makeLocalId(now),
+          createTime: now,
+          modifyTime: now,
+          summary: ''
+        }));
+        const rec = await readBackRecord(o.call, made.noteId, content);
+        return {
+          mode: 'conflict',
+          reason: reason,
+          error: fetchErr ? String((fetchErr && fetchErr.message) || fetchErr) : '',
+          noteId: made.noteId,
+          originalNoteId: existingId,
+          title: ctitle,
+          backendVersion: made.backendVersion,
+          content: content,
+          citedDocIds: citedDocIds,
+          unresolved: unresolved,
+          record: rec,
+          recordError: await rememberRecord(made.noteId, rec)
+        };
+      }
+    }
+
     if (remote) {
       const saved = await updateDoc(o.call, Object.assign({}, base, {
         docId: remote.docId,
@@ -478,33 +576,36 @@ async function pushNote(opts) {
         backendVersion: remote.backendVersion,
         summary: remote.summary
       }));
+      const rec = await readBackRecord(o.call, saved.noteId, content);
       return {
         mode: 'set',
         noteId: saved.noteId,
         backendVersion: saved.backendVersion,
         content: content,
         citedDocIds: citedDocIds,
-        unresolved: unresolved
+        unresolved: unresolved,
+        record: rec,
+        recordError: await rememberRecord(saved.noteId, rec)
       };
     }
   }
 
-  const localId = 'local-' + (typeof crypto !== 'undefined' && crypto.randomUUID
-    ? crypto.randomUUID()
-    : now.toString(36) + Math.random().toString(36).slice(2, 8));
   const made = await createDoc(o.call, Object.assign({}, base, {
-    docId: localId,
+    docId: makeLocalId(now),
     createTime: now,
     modifyTime: now,
     summary: ''
   }));
+  const rec = await readBackRecord(o.call, made.noteId, content);
   return {
     mode: 'add',
     noteId: made.noteId,
     backendVersion: made.backendVersion,
     content: content,
     citedDocIds: citedDocIds,
-    unresolved: unresolved
+    unresolved: unresolved,
+    record: rec,
+    recordError: await rememberRecord(made.noteId, rec)
   };
 }
 
@@ -523,5 +624,7 @@ module.exports = {
   fetchDoc: fetchDoc,
   createDoc: createDoc,
   updateDoc: updateDoc,
+  stableStringify: stableStringify,
+  canonicalDocHash: canonicalDocHash,
   pushNote: pushNote
 };

@@ -1,0 +1,39 @@
+{
+  "at": "2026-12-11T09:46:00+08:00",
+  "note": "模拟客户端在 ima 侧改正文 -> 本地再推 -> 冲突另存；原笔记 modify_time 不变",
+  "first": {
+    "mode": "add",
+    "noteId": "7536969563244313",
+    "hash": "f799f14d203da93ba4a3f0ed5eff591e58d36a9edc4f62a13d1cd6182f06532d",
+    "verified": true
+  },
+  "remoteEdit": {
+    "backendVersion": "1796953575115",
+    "modifyTime": 1796953575115,
+    "title": "IMA冲突防护-4B演练"
+  },
+  "conflict1": {
+    "mode": "conflict",
+    "reason": "remote_changed",
+    "noteId": "7536969567440639",
+    "title": "【冲突笔记】IMA冲突防护-4B演练-20261211-0946"
+  },
+  "conflict2": {
+    "mode": "conflict",
+    "reason": "remote_changed",
+    "noteId": "7536969571654057",
+    "title": "【冲突笔记】IMA冲突防护-4B演练-20261211-0946-2"
+  },
+  "originalAfter": {
+    "modifyTime": 1796953575115,
+    "hasClientText": true
+  },
+  "copy1": {
+    "title": "【冲突笔记】IMA冲突防护-4B演练-20261211-0946",
+    "hasLocalText": true
+  },
+  "fresh": {
+    "mode": "add",
+    "noteId": "7536969571632943"
+  }
+}

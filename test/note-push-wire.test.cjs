@@ -133,8 +133,10 @@ test('pushNote 新建: add_doc 一次成型, 两个引用都进 cited_docids', a
     resolve: (t) => ({ A: { docId: 'a1', title: 'A' }, B: { docId: 'b1', title: 'B' } }[t] || null),
     kbId: 'kb-1'
   });
-  assert.strictEqual(actions.length, 1);
+  /* add_doc 建笔记 + get_doc 读回记指纹 */
+  assert.strictEqual(actions.length, 2);
   assert.strictEqual(actions[0].action, 'add_doc');
+  assert.strictEqual(actions[1].action, 'get_doc');
   assert.strictEqual(actions[0].body.knowledge_base_id, 'kb-1');
   assert.ok(Array.isArray(actions[0].body.doc_info.attach_info.attach_info));
   assert.strictEqual(r.mode, 'add');
@@ -166,7 +168,8 @@ test('pushNote 更新: 先 get_doc 取版本, 再 set_doc 整篇覆盖', async (
     resolve: (t) => (t === 'A' ? { docId: 'a1', title: 'A' } : null),
     existing: { docId: '7001' }
   });
-  assert.deepStrictEqual(actions.map((x) => x.action), ['get_doc', 'set_doc']);
+  /* get_doc 读最新版 -> set_doc 整篇覆盖 -> get_doc 读回记冲突防护指纹 */
+  assert.deepStrictEqual(actions.map((x) => x.action), ['get_doc', 'set_doc', 'get_doc']);
   const set = actions[1].body;
   assert.strictEqual(set.docid, '7001');
   assert.strictEqual(set.doc_ver.doc_ver, 'ver-7');
@@ -218,7 +221,7 @@ test('pushNote 远端已删除(100006): 退回 add_doc 重建', async () => {
     resolve: () => ({ docId: 'a1', title: 'A' }),
     existing: { docId: '7001' }
   });
-  assert.deepStrictEqual(actions, ['get_doc', 'add_doc']);
+  assert.deepStrictEqual(actions, ['get_doc', 'add_doc', 'get_doc']);
   assert.strictEqual(r.mode, 'add');
   assert.strictEqual(r.noteId, '9100');
 });
