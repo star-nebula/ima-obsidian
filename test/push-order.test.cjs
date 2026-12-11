@@ -127,10 +127,18 @@ function pushRule(dir, kbId, kbName) {
   };
 }
 
-function makeGuard() {
-  const hash = notePush.canonicalDocHash('[]');
+function makeGuard(remoteContent) {
+  const fallback = notePush.canonicalDocHash('[]');
+  const queries = [];
   return {
-    get: async () => ({ hash: hash }),
+    queries: queries,
+    get: async (docId) => {
+      queries.push(docId);
+      const content = remoteContent && Object.prototype.hasOwnProperty.call(remoteContent, docId)
+        ? remoteContent[docId]
+        : '[]';
+      return { hash: notePush.canonicalDocHash(content) };
+    },
     put: async () => {},
     drop: async () => {},
     nextConflictTitle: async (id) => '冲突-' + id
@@ -499,4 +507,105 @@ test('4J-7 排序不改 4B hash 比较: 无变化全 skipped, 只重推改动的
     inlineLinks(setB.body).map((x) => x.docId),
     ['note-A-目标笔记', 'note-A-目标笔记']
   );
+});
+
+test('4J-8 旧 OpenAPI 记录无 noteId: 会话路由不 skip, 同轮补编号后 B 成 chip', async () => {
+  const files = sampleFiles().filter((f) => /\/[AB]-/.test(f.path));
+  const a = files.find((f) => f.name.indexOf('A-') === 0);
+  const b = files.find((f) => f.name.indexOf('B-') === 0);
+  const p = makePlugin({
+    settings: {
+      dirMappings: [pushRule('samples', KB, 'test')],
+      fileStates: {
+        [a.path]: {
+          pushHash: hashBody(a.content),
+          kbId: KB,
+          uploadedName: a.name,
+          mediaId: 'old-import-media',
+          kbAttached: true,
+          syncedAt: 1
+        }
+      }
+    },
+    vault: makeVault([b, a])
+  });
+  const mock = makeSessionMock();
+  wireSession(p, mock);
+  clearNotices();
+
+  await p.runPush(p.settings.dirMappings, 'b4j-old-openapi', true, { full: true });
+
+  const add = addByTitle(mock);
+  assert.ok(add.has('A-目标笔记'), 'A 有旧 hash 但没有 noteId, 必须 add_doc');
+  assert.ok(add.has('B-引用A'), 'B 仍需正常新建');
+  const order = addCalls(mock).map((c) => c.body.doc_info.basic_info.basic_info.title);
+  assert.ok(order.indexOf('A-目标笔记') < order.indexOf('B-引用A'), 'A 必须先于 B');
+  assert.strictEqual(p.settings.lastPushResult.created, 2, 'A 不能因为 hash 相同被 skipped');
+  assert.strictEqual(p.settings.lastPushResult.skipped, 0);
+  assert.strictEqual(mock.calls.filter((c) => c.action === 'set_doc').length, 0,
+    '没有 noteId 不能走 set_doc');
+  assert.ok(p.settings.fileStates[a.path].noteId, 'A 必须拿到会话 noteId');
+  assert.strictEqual(p.settings.fileStates[b.path].unresolved, undefined, 'B 不应留下 unresolved');
+  assert.deepStrictEqual(
+    inlineLinks(add.get('B-引用A').body),
+    [{ docId: 'note-A-目标笔记', title: 'A-目标笔记' }],
+    '同轮 A 拿到编号后, B 必须成 chip'
+  );
+});
+
+test('4J-9 4B 守卫: 排序重排后只重推真正变化的 B, 不误判冲突', async () => {
+  const files = sampleFiles().filter((f) => /\/[AB]-/.test(f.path));
+  const a = files.find((f) => f.name.indexOf('A-') === 0);
+  const b = files.find((f) => f.name.indexOf('B-') === 0);
+  const state = (file) => ({
+    pushHash: hashBody(file.content),
+    kbId: KB,
+    uploadedName: file.name,
+    mediaId: '',
+    noteId: 'note-' + file.basename,
+    kbAttached: true,
+    syncedAt: 1
+  });
+  const p = makePlugin({
+    settings: {
+      dirMappings: [pushRule('samples', KB, 'test')],
+      fileStates: {
+        [a.path]: state(a),
+        [b.path]: state(b)
+      }
+    },
+    vault: makeVault([b, a])
+  });
+  const mock = makeSessionMock();
+  wireSession(p, mock);
+  const guard = makeGuard({
+    'note-A-目标笔记': '[]',
+    'note-B-引用A': '[]'
+  });
+  p.pushGuard = () => guard;
+  clearNotices();
+
+  const ordered = await p.orderPushBatch([b, a]);
+  assert.deepStrictEqual(ordered.map((f) => f.name), ['A-目标笔记.md', 'B-引用A.md'],
+    '输入逆序, 排序后 A 先于 B');
+
+  b.content = b.content.trimEnd() + '\n\n再引用一次 [[A-目标笔记]]。\n';
+  b.stat.size = Buffer.byteLength(b.content);
+  p.app.vault.map.set(b.path, b);
+  mock.calls.length = 0;
+
+  await p.runPush(p.settings.dirMappings, 'b4j-4b-guard', true, { full: true });
+
+  assert.strictEqual(p.settings.lastPushResult.created, 1);
+  assert.strictEqual(p.settings.lastPushResult.skipped, 1);
+  assert.strictEqual(p.settings.lastPushResult.conflict, 0,
+    'guard 记录与远端一致, 不应因为排序误判 conflict');
+  const sets = mock.calls.filter((c) => c.action === 'set_doc');
+  assert.deepStrictEqual(sets.map((c) => c.body.docid), ['note-B-引用A']);
+  assert.deepStrictEqual(
+    inlineLinks(sets[0].body).map((x) => x.docId),
+    ['note-A-目标笔记', 'note-A-目标笔记']
+  );
+  assert.ok(guard.queries.includes('note-B-引用A'), 'B 必须查 guard 记录');
+  assert.ok(!guard.queries.includes('note-A-目标笔记'), 'A 被 skip, 不应查 guard');
 });

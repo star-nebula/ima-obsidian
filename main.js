@@ -2495,9 +2495,14 @@ class ImaPushPlugin extends Plugin {
     await this.ensureKbInRoute(kbId);
     /* 上次挂库失败(kbAttached=false)的条目不能因内容没变而跳过, 否则永远停在孤儿状态 */
     const hasUnresolved = !!(st && Array.isArray(st.unresolved) && st.unresolved.length);
+    /* 4J: 旧 OpenAPI import_doc 的 fileState 有 hash 但没有会话 noteId;
+       会话路由下若按 hash 跳过, 这篇永远拿不到 noteId, 指向它的双链会一直 unresolved */
+    const needsSessionNoteId = route === 'session' && info.media_type === MEDIA_TYPE_MD &&
+      !(st && st.noteId);
     /* 4J: 上轮有双链没解析出来的文件欠一次补引用, 即使正文 hash 没变也重推;
        没有 unresolved 的文件仍按 hash 跳过 —— 绝不把 skipped 一律改成重推 */
-    if (!force && !hasUnresolved && st && st.pushHash === h && st.kbId === kbId && st.kbAttached !== false)
+    if (!force && !hasUnresolved && !needsSessionNoteId && st &&
+        st.pushHash === h && st.kbId === kbId && st.kbAttached !== false)
       return { result: 'skipped' };
 
     /* 分流: 会话模式一律走内部笔记接口(add_doc/set_doc)，普通笔记也落成 fmt2 纯文本；
