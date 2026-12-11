@@ -1,9 +1,9 @@
 {
   "id": "tencent-ima-sync",
   "name": "IMA知识库同步",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "minAppVersion": "1.5.0",
-  "description": "通过IMA 官方 OpenAPI双向同步 Obsidian与腾讯 IMA知识库.",
+  "description": "Obsidian 与腾讯 IMA 知识库双向同步：支持 [[双链]] 与笔记内部引用互转，插件内扫码登录。",
   "author": "杨宇轩",
   "isDesktopOnly": true
 }
