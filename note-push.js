@@ -456,6 +456,7 @@ async function updateDoc(call, doc) {
     resolve(target)     -> {docId,title} | null, 同步函数
     existing            {docId} 存在则 set_doc, 否则 add_doc
     kbId / folderId     可选, add_doc 的知识库归属
+    path                可选, 本地相对路径(记进冲突防护记录, 供拉取侧 docId -> 文件名反解)
     guard               可选, 冲突防护记录(生产用 push-records.js 注入):
                           get(docId) -> {hash} | null
                           put(docId, {hash, at, modifyTime})
@@ -509,7 +510,8 @@ async function pushNote(opts) {
   /* 记录写失败不拦推送(正文已经上去了), 但要把错误带回调用方留痕 */
   const rememberRecord = async (noteId, rec) => {
     if (!guard || typeof guard.put !== 'function') return '';
-    try { await guard.put(noteId, rec); return ''; } catch (e) { return String((e && e.message) || e); }
+    const payload = Object.assign({}, rec, { path: String(o.path || '') });
+    try { await guard.put(noteId, payload); return ''; } catch (e) { return String((e && e.message) || e); }
   };
 
   if (o.existing && o.existing.docId) {

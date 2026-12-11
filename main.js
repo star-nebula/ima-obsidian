@@ -1643,7 +1643,12 @@ class ImaPushPlugin extends Plugin {
           if (!this._noteIndex) this._noteIndex = await this.loadNoteIndex();
           const r = await notePull.pullNoteFile({
             getFmt2: (noteId) => this.api.getDocContent(noteId, 2),
-            index: this._noteIndex,
+            /* 先查 frontmatter 索引(改名后仍准), miss 时退回推送记录里的本地路径 */
+            index: notePull.composeIndex(
+              this._noteIndex,
+              this.pushGuard(),
+              (p) => !!this.app.vault.getAbstractFileByPath(p)
+            ),
             exists: () => !!existing,
             readText: () => vaultIO(this.app.vault.cachedRead(existing), '读取 ' + targetPath),
             writeText: (p, text) => vaultIO(this.app.vault.create(p, text), '写入 ' + p),
@@ -1653,7 +1658,8 @@ class ImaPushPlugin extends Plugin {
             onIndex: (id, rec) => { this._noteIndex.set(id, rec); noteIndexDirty = true; }
           }, e, targetPath);
           if (r.unresolved && r.unresolved.length) {
-            r.unresolved.forEach(u => errors.push(targetPath + ' — 引用目标 docId ' + (u.docId || '?') + ' 不在本地 vault，已写入悬空链'));
+            r.unresolved.forEach(u => errors.push(targetPath + ' — 引用目标《' + (u.title || '?') + '》docId ' +
+              (u.docId || '?') + ' 不在本地 vault，已写入悬空链'));
           }
           if (r.result === 'same') { stats.same++; continue; }
           if (r.result === 'conflict') {
@@ -1904,6 +1910,7 @@ class ImaPushPlugin extends Plugin {
         resolve: (t) => map.get(t) || null,
         existing: existingId ? { docId: existingId } : null,
         kbId: kbId || undefined,
+        path: file.path,
         guard: this.pushGuard()
       });
     } catch (e) {
