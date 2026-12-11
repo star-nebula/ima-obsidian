@@ -336,9 +336,41 @@ function buildAddDocRequest(doc) {
 
 /* ---------- 推送侧: [[双链]] -> inline_link 的真实写入 ---------- */
 
+/* 代码块/行内代码里的 [[...]] 是示例文本, 不是双链:
+   扫描前把代码区域替换成空格(保留换行), 避免把 `[[...]]` 记成未解析目标而每轮重推 */
+function maskCode(markdown) {
+  const src = String(markdown == null ? '' : markdown);
+  const chars = src.split('');
+  const mask = (from, to) => {
+    for (let k = from; k < to; k++) if (chars[k] !== '\n') chars[k] = ' ';
+  };
+  let i = 0;
+  while (i < src.length) {
+    if (src.startsWith('```', i)) {
+      const end = src.indexOf('```', i + 3);
+      if (end === -1) { mask(i, src.length); break; }
+      mask(i, end + 3);
+      i = end + 3;
+      continue;
+    }
+    if (src[i] === '`') {
+      let run = 1;
+      while (src[i + run] === '`') run++;
+      const fence = '`'.repeat(run);
+      const end = src.indexOf(fence, i + run);
+      if (end === -1) { i += run; continue; }
+      mask(i, end + run);
+      i = end + run;
+      continue;
+    }
+    i++;
+  }
+  return chars.join('');
+}
+
 /* 正文里有没有 Obsidian 双链; 有才走内部笔记接口, 没有保持 import_doc 老路径 */
 function hasWikilinks(markdown) {
-  return /\[\[[^\]\n]+?\]\]/.test(String(markdown == null ? '' : markdown));
+  return /\[\[[^\]\n]+?\]\]/.test(maskCode(markdown));
 }
 
 /* 按 Obsidian 链接口径找目标文件: 先精确路径(带不带 .md), 再唯一同名 basename。
@@ -357,7 +389,7 @@ function findLinkFile(target, files) {
 
 /* 提取双链目标(去别名/标题/块引用), 保序去重; 用于上报未解析清单 */
 function wikilinkTargets(markdown) {
-  const src = String(markdown == null ? '' : markdown);
+  const src = maskCode(markdown);
   const out = [];
   const seen = new Set();
   const re = /\[\[([^\]\n]+?)\]\]/g;
@@ -373,6 +405,117 @@ function wikilinkTargets(markdown) {
     }
   }
   return out;
+}
+
+/* ---------- 4J: 本轮批量推送按引用关系排序 ---------- */
+
+/* 只在本轮待推送文件内排序: 被引用方先推, 同批后推的笔记才能拿到前面笔记的 docId.
+   items: [{ path, markdown }], 非 md 文件 markdown 传空串.
+   opts.resolveFile(target) -> { path } | null, 与推送侧同一套 Obsidian 链接解析口径.
+   批次外的目标不产生依赖(不把全 vault 拉进来); 互相引用的环用强连通分量收敛,
+   环内保持原相对顺序, 不死锁也不报错. 返回新数组, 不修改入参. */
+function orderPushFiles(items, opts) {
+  const list = Array.isArray(items) ? items.slice() : [];
+  const n = list.length;
+  if (n < 2) return list;
+  const o = opts || {};
+  const resolveFile = typeof o.resolveFile === 'function' ? o.resolveFile : null;
+  const byPath = new Map();
+  list.forEach((it, i) => {
+    if (it && it.path) byPath.set(String(it.path), i);
+  });
+
+  /* deps[i] = 第 i 篇引用的批次内文件下标集合(依赖方 -> 被依赖方) */
+  const deps = new Array(n);
+  for (let i = 0; i < n; i++) deps[i] = new Set();
+  for (let i = 0; i < n; i++) {
+    const md = String((list[i] && list[i].markdown) == null ? '' : list[i].markdown);
+    if (!md) continue;
+    for (const target of wikilinkTargets(md)) {
+      let hit = null;
+      try {
+        hit = resolveFile ? resolveFile(target) : null;
+      } catch (e) {
+        hit = null;
+      }
+      if (!hit || !hit.path) continue;
+      const j = byPath.get(String(hit.path));
+      if (j == null || j === i) continue;   /* 自引用不参与排序 */
+      deps[i].add(j);
+    }
+  }
+
+  /* Tarjan 求强连通分量: 环不拆开, 整块按原顺序输出 */
+  const index = new Array(n).fill(-1);
+  const low = new Array(n).fill(0);
+  const onStack = new Array(n).fill(false);
+  const stack = [];
+  const sccOf = new Array(n).fill(-1);
+  const sccs = [];
+  let counter = 0;
+  const strongConnect = (v) => {
+    index[v] = counter;
+    low[v] = counter;
+    counter++;
+    stack.push(v);
+    onStack[v] = true;
+    for (const w of deps[v]) {
+      if (index[w] === -1) {
+        strongConnect(w);
+        low[v] = Math.min(low[v], low[w]);
+      } else if (onStack[w]) {
+        low[v] = Math.min(low[v], index[w]);
+      }
+    }
+    if (low[v] === index[v]) {
+      const members = [];
+      let w;
+      do {
+        w = stack.pop();
+        onStack[w] = false;
+        sccOf[w] = sccs.length;
+        members.push(w);
+      } while (w !== v);
+      members.sort((a, b) => a - b);
+      sccs.push(members);
+    }
+  };
+  for (let i = 0; i < n; i++) if (index[i] === -1) strongConnect(i);
+
+  /* 凝聚图: 被依赖方 SCC -> 依赖方 SCC; 入度 0 的先出 */
+  const out = sccs.map(() => new Set());
+  const indeg = new Array(sccs.length).fill(0);
+  for (let i = 0; i < n; i++) {
+    for (const j of deps[i]) {
+      const dependent = sccOf[i];
+      const dependency = sccOf[j];
+      if (dependent === dependency || out[dependency].has(dependent)) continue;
+      out[dependency].add(dependent);
+      indeg[dependent]++;
+    }
+  }
+  const ready = [];
+  for (let s = 0; s < sccs.length; s++) if (indeg[s] === 0) ready.push(s);
+  const ordered = [];
+  while (ready.length) {
+    /* 同层按原文件序取最小, 保证每次结果稳定可复现 */
+    let pick = 0;
+    for (let k = 1; k < ready.length; k++) {
+      if (sccs[ready[k]][0] < sccs[ready[pick]][0]) pick = k;
+    }
+    const s = ready.splice(pick, 1)[0];
+    ordered.push(...sccs[s]);
+    for (const d of out[s]) {
+      indeg[d]--;
+      if (indeg[d] === 0) ready.push(d);
+    }
+  }
+  /* 凝聚图理论上无环; 防御性兜底保证不丢文件 */
+  if (ordered.length !== n) {
+    const seen = new Set(ordered);
+    for (let i = 0; i < n; i++) if (!seen.has(i)) ordered.push(i);
+  }
+  return ordered.map((i) => list[i]);
 }
 
 /* 字数按客户端口径近似: CJK 逐字 + 拉丁词/数字 */
@@ -622,6 +765,7 @@ module.exports = {
   hasWikilinks: hasWikilinks,
   findLinkFile: findLinkFile,
   wikilinkTargets: wikilinkTargets,
+  orderPushFiles: orderPushFiles,
   countWords: countWords,
   fetchDoc: fetchDoc,
   createDoc: createDoc,
