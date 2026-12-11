@@ -1,0 +1,13 @@
+{
+  "at": "2026-12-11T09:50:00+08:00",
+  "note": "真实拉取: get_doc fmt2 -> renderFmt2Doc -> 临时 vault；docId 靠推送记录的本地路径反解",
+  "noteId": "7536970527955664",
+  "title": "IMA拉取演练-4C来源",
+  "remoteInlineLinks": 2,
+  "citedDocIds": ["7536747403565698", "7536786351870779"],
+  "resolveVia": "push-records path (frontmatter 索引为空)",
+  "pulledMarkdown": "---\nima_note_id: \"7536970527955664\"\nima_media_id: \"note_x_7536970527955664\"\n---\n# 4C 拉取演练\n\n见 [[目标笔记B]] 与 [[3B靶子]]。\n",
+  "result": "created",
+  "unresolved": [],
+  "vault": "%TEMP%\\ima-4c-vault-wRAVxH（演练后已删除）"
+}

@@ -10,8 +10,10 @@
 const WIKILINK_UNSAFE = /[#^[\]|]/;
 const URL_PLACEHOLDER = 'http://ima.qq.note/note.com';
 
+/* 双链显示文本(别名)里的语法字符要转义, 否则会被 Obsidian 当成别名分隔符/标题/块引用/[[]] 边界。
+   目标路径本身含这些字符时 wikilink 无法可靠解析, 由 renderLink 降级成 markdown 链接。 */
 function escapeAlias(text) {
-  return String(text == null ? '' : text).replace(/\|/g, '\\|');
+  return String(text == null ? '' : text).replace(/([|\[\]#^])/g, '\\$1');
 }
 
 function escapeMarkdownText(text) {

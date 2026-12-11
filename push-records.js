@@ -74,7 +74,12 @@ class PushRecords {
   get(docId) {
     const rec = this.data.docs[String(docId)];
     if (!rec || !rec.hash) return null;
-    return { hash: String(rec.hash), at: rec.at || '', modifyTime: Number(rec.modifyTime) || 0 };
+    return {
+      hash: String(rec.hash),
+      at: rec.at || '',
+      modifyTime: Number(rec.modifyTime) || 0,
+      path: String(rec.path || '')
+    };
   }
 
   put(docId, rec) {
@@ -82,7 +87,9 @@ class PushRecords {
     this.data.docs[String(docId)] = {
       hash: String(r.hash || ''),
       at: r.at || new Date().toISOString(),
-      modifyTime: Number(r.modifyTime) || 0
+      modifyTime: Number(r.modifyTime) || 0,
+      /* 推送时的本地相对路径: 拉取侧 docId -> 本地文件名 的兜底映射 */
+      path: String(r.path || '')
     };
     this.save();
   }

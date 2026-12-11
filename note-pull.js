@@ -27,6 +27,26 @@ function frontmatterFor(entry, noteId) {
   return lines.join('\n');
 }
 
+/*
+  拉取侧 resolve 索引: 先查 vault 里的 frontmatter 索引(改名后仍指向新路径),
+  查不到再退回推送记录里的本地路径(docId -> 推送时的相对路径)。
+  退回项必须仍在 vault 里 —— 改名/删除后的旧记录不能造出一个假链接。
+*/
+function composeIndex(primary, records, exists) {
+  return {
+    get(docId) {
+      const id = String(docId == null ? '' : docId);
+      if (!id) return null;
+      const hit = primary && typeof primary.get === 'function' ? primary.get(id) : null;
+      if (hit && hit.path) return hit;
+      const rec = records && typeof records.get === 'function' ? records.get(id) : null;
+      if (!rec || !rec.path) return null;
+      if (typeof exists === 'function' && !exists(rec.path)) return null;
+      return { title: noteIndex.titleFromPath(rec.path), path: rec.path };
+    }
+  };
+}
+
 /* entry: {mediaId, title, kbName}；targetPath: vault 相对路径
    返回 { result: 'created'|'same'|'conflict', markdown, unresolved, noteId } */
 async function pullNoteFile(deps, entry, targetPath) {
@@ -58,5 +78,6 @@ async function pullNoteFile(deps, entry, targetPath) {
 
 module.exports = {
   frontmatterFor: frontmatterFor,
+  composeIndex: composeIndex,
   pullNoteFile: pullNoteFile
 };
