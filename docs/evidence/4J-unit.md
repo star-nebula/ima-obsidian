@@ -126,3 +126,13 @@ dist/main.js: 8 个模块, 234103 字节
 - `test-vault/samples/` 未改动（mtime 仍为 2026-12-11 17:45:24）；测试使用 `test/fixtures/4g-samples.json` 快照。
 - 未跑真实 IMA 推送/拉取；C 的 `甲|乙#丁`、D1 的 `方括号[1]#井号` 真机读回待 4I 合入后验证。
 - 未合并 `main`、未 push。
+
+## 8. 旧构建点「Force re-push all」的结论
+
+结论：**能转换所有“目标笔记在 IMA 已存在且本地有 noteId”的引用；不能把 E 和 F 变成内联引用，因为它们本来就不该变成引用。**
+
+- 旧构建 `ac4ac3a` 的 `pushFile()` 跳过条件仍以 `!force` 开头（旧行见 `git show ac4ac3a:main.js` 的 `if (!force && st && st.pushHash === h ...)`）。点「Force re-push all」时 `force=true`，所有文件都会进入 `pushNoteViaSession()`，不依赖排序。
+- `preparePushLinks()` 调用 `noteIdForPath()`；后者先读 `fileStates[path].noteId`。当前 `test-vault` 的 7 篇 fileStates 都有 noteId（A `7537121392874950`、B `7537097384677726`、C `7537097384658394`、D1 `7537097380466494`、D2 `7537097380486860`、E `7537097376268344`、F `7537097376272206`），所以 A/D2 的目标编号在重推 B/C 时读得到，顺序不再是阻塞点。
+- 因此旧构建做 Force 重推，B 的 `[[A-目标笔记]]` 和 C 的 `[[A-目标笔记]]` / `[[D2-竖线别名|甲\|乙#丁]]` 会变成 `inline_link`；A 正文里的行内代码示例不会被当成引用。
+- E 指向不存在的目标，按既有边界保留 `[[E-这个目标不存在]]`；F 自引用按既有边界保留 `[[F-自引用]]`；D1 是普通 Markdown 链接，A 的行内代码是示例文本。这四项不是 4J 修复能改变的，也不应被算作“全部 7 篇都变成引用”。
+- 4J 的真实增量因此是：**首次批量推送就按引用顺序命中**、**不点 Force 的普通同步也会因 unresolved 自动补推**，以及旧 OpenAPI 状态没有 noteId 时不会误 skip；Force 重推是用户当前可立即使用的兜底，不是 4J 新增的能力。

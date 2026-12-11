@@ -5,7 +5,7 @@
 | 项 | 值 |
 | --- | --- |
 | 插件 id | `tencent-ima-sync` |
-| 当前版本 | `0.7.0` |
+| 当前版本 | `0.8.0` |
 | 最低 Obsidian 版本 | `1.5.0` |
 | 平台 | 仅桌面端（Windows / macOS / Linux） |
 | 许可证 | MIT © 2026 杨宇轩（YangYuXuan） |
@@ -95,7 +95,7 @@ LICENSE          # MIT
 
 ## 版本与变更
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前 `0.7.0` 包含：拉取目录递归修复、二进制增量判定补内容因子（VULN-03）、运行锁可观测性与兜底（看门狗 / 强制解锁 / 本地 I/O 超时）。
+见 [CHANGELOG.md](CHANGELOG.md)。当前 `0.8.0` 包含：拉取目录递归修复、二进制增量判定补内容因子（VULN-03）、运行锁可观测性与兜底（看门狗 / 强制解锁 / 本地 I/O 超时）。
 
 ## 开发
 
@@ -108,7 +108,7 @@ node tools/build.js           # 重新生成 dist/main.js（发布产物）
 ```
 
 `node tools/build.js --check` 只校验 `dist/` 是否与源码一致（提交前/CI 用）。
-然后在 Obsidian 里**重载插件**（设置里关闭再开启，或重启 Obsidian）—— `main.js` 不热重载。控制台出现 `[ima-sync] loaded v0.7.0 (...)` 即说明新代码已生效。
+然后在 Obsidian 里**重载插件**（设置里关闭再开启，或重启 Obsidian）—— `main.js` 不热重载。控制台出现 `[ima-sync] loaded v0.8.0 (...)` 即说明新代码已生效。
 
 ## 免责声明
 
