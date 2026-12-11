@@ -1,0 +1,88 @@
+{
+  "at": "2026-12-11T07:04:59.664Z",
+  "env": "无 Client ID / API Key；仅本机扫码会话；内存 vault",
+  "entries": {
+    "pushCurrent:4F测试-目标笔记": {
+      "ok": true,
+      "noteId": "7537047346611738",
+      "result": {
+        "type": "finish",
+        "text": "已上传为「4F测试-目标笔记」",
+        "error": false
+      },
+      "notices": []
+    },
+    "pushCurrent:4F测试-引用笔记": {
+      "ok": true,
+      "noteId": "7537047350825816",
+      "result": {
+        "type": "finish",
+        "text": "已上传为「4F测试-引用笔记」",
+        "error": false
+      },
+      "notices": []
+    },
+    "pushCurrent:4F测试-普通笔记": {
+      "ok": true,
+      "noteId": "7537047359215261",
+      "result": {
+        "type": "finish",
+        "text": "已上传为「4F测试-普通笔记」",
+        "error": false
+      },
+      "notices": []
+    },
+    "forceRepushAll": {
+      "ok": true,
+      "result": {
+        "at": 1796972707935,
+        "total": 3,
+        "created": 3,
+        "renamed": 0,
+        "skipped": 0,
+        "conflict": 0,
+        "failed": 0,
+        "errors": []
+      },
+      "notices": []
+    },
+    "pullAll": {
+      "ok": true,
+      "result": {
+        "type": "finish",
+        "text": "拉取完成：新增 10 / 相同 0 / 冲突 0 / 失败 0",
+        "error": false
+      },
+      "notices": [],
+      "pulledReference": "---\nima_note_id: \"7537047350825816\"\nima_media_id: \"note_cls1_c3cca99d90534b9a14ccd5f3f55606f8_7537047350825816\"\nima_kb: \"我的知识库\"\n---\n# 4F测试-引用笔记\n\n引用目标：[[4F测试-目标笔记]]\n"
+    },
+    "syncAll": {
+      "ok": true,
+      "result": {
+        "type": "finish",
+        "text": "同步完成：共 13 个文件，成功 13，失败 0",
+        "error": false
+      },
+      "notices": []
+    }
+  },
+  "notes": [
+    {
+      "file": "4F测试-目标笔记.md",
+      "noteId": "7537047346611738"
+    },
+    {
+      "file": "4F测试-引用笔记.md",
+      "noteId": "7537047350825816"
+    },
+    {
+      "file": "4F测试-普通笔记.md",
+      "noteId": "7537047359215261"
+    }
+  ],
+  "readBack": {
+    "inlineLinkDocId": "7537047346611738",
+    "title": "4F测试-目标笔记",
+    "mediaType": 11
+  }
+}

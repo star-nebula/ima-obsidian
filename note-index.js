@@ -27,11 +27,15 @@ function frontmatterField(text, key) {
   return null;
 }
 
-/* knowledge 列表的 media_id: note_<uid>_<noteId>；noteId 取最后一段 */
+/* knowledge 列表的 media_id 有两种:
+   note_<uid>_<noteId> 与 note_cls1_<32位hex>_<noteId>（新笔记）。
+   noteId 永远是最后一个下划线段；只接受纯数字，避免把 markdown_/folder_ 误判成笔记。 */
 function noteIdFromMediaId(mediaId) {
   const s = String(mediaId == null ? '' : mediaId);
-  const m = s.match(/^note_[^_]+_(.+)$/);
-  return m ? m[1] : '';
+  if (!s.startsWith('note_')) return '';
+  const parts = s.split('_');
+  const last = parts[parts.length - 1] || '';
+  return /^\d+$/.test(last) ? last : '';
 }
 
 function isNoteEntry(entry) {

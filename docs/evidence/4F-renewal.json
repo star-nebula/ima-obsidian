@@ -1,0 +1,27 @@
+{
+  "at": "2026-12-11T06:58:23.919Z",
+  "env": "真实会话只读；副本写入仓内 .tmp-4f-* 后删除",
+  "success": {
+    "label": "过期 access token + 有效 refresh token",
+    "ok": true,
+    "stateBefore": "refreshable",
+    "stateAfter": "valid",
+    "tokenChanged": true,
+    "refreshTokenChanged": false
+  },
+  "rejected": {
+    "label": "过期 access token + 被拒的 refresh token",
+    "ok": false,
+    "stateBefore": "refreshable",
+    "code": "SESSION_EXPIRED",
+    "message": "登录已过期，请重新扫码（41）"
+  },
+  "dead": {
+    "label": "access token 与 refresh token 都过期",
+    "ok": false,
+    "stateBefore": "expired",
+    "code": "SESSION_EXPIRED",
+    "message": "登录已过期，请重新扫码"
+  },
+  "pass": true
+}

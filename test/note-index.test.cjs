@@ -14,6 +14,7 @@ test('01 frontmatter 读取引号与非引号两种写法', () => {
 
 test('02 media_id 提取 note_id 与笔记判定', () => {
   assert.strictEqual(ni.noteIdFromMediaId('note_c3cc_7473368915793398'), '7473368915793398');
+  assert.strictEqual(ni.noteIdFromMediaId('note_cls1_c3cca99d90534b9a14ccd5f3f55606f8_7537047359215261'), '7537047359215261');
   assert.strictEqual(ni.noteIdFromMediaId('markdown_c3cc_abc'), '');
   assert.strictEqual(ni.isNoteEntry({ mediaType: 11, mediaId: 'note_x_1' }), true);
   assert.strictEqual(ni.isNoteEntry({ mediaType: 7, mediaId: 'markdown_x_1' }), false);
