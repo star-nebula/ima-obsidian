@@ -3,7 +3,7 @@
 - 日期：2026-12-11
 - 分支：`fix/4i-kb-routing`
 - 范围：库列表来源、规则/fileState 归一、挂库失败判定、无规则 Push current note 提示
-- 数据说明：本文不记录任何 token、session、client_id、api_key；单测全部使用 mock，不调用真实 IMA 账号
+- 数据说明：本文不记录任何 token、session、client_id、api_key；单测用 mock，第 4 节另记真机会话回读
 
 ## 1. 代码路径
 
@@ -43,8 +43,31 @@
 - `dist` 三件套已同步到 `test-vault\.obsidian\plugins\tencent-ima-sync\`，`main.js` SHA-256 与 `dist/main.js` 一致
 - `test-vault/` 仍被 `.gitignore` 忽略，未提交
 
-## 4. 未覆盖 / 风险
+## 4. 真机只读回读
 
-- 未对真实 IMA 账号做本轮写入验证；真实 `add_knowledge` 成功路径沿用 4H 已实测的会话 id。
+日期：2026-12-11。使用 `test-vault` 的真实扫码会话；脚本只在内存改 settings，不改 `data.json`，不打印 token。
+
+| 判据 | 实测 |
+| --- | --- |
+| 路由 | `authRoute()=session`；知识库列表 7 个，全部纯数字 id，无 `ima_kb_` |
+| 规则归一 | `samples` 规则从 `ima_kb_0qTezqy4` 改为 `7537096579374155`（同名 test），`rulesAfter` 无 `ima_kb_` |
+| 四入口目标库 | Push current note / Push now / Force re-push all / Sync 均为 `7537096579374155` |
+| 挂库成功 | 7 个 samples 的 `fileStates` 均为 `kbId=7537096579374155`、`kbAttached=true`；`get_knowledge_list` 9 条，含 `B-引用A` 与其余 6 个 samples |
+| 无规则 Push current note | Notice：「当前笔记不在同步规则内，将上传到「我的知识库」」；新建 `7537108793165606`，挂入 `001a49aef2c033ba` |
+| 挂库失败 | 模拟 `add_knowledge` 返回 51：`lastPushResult.failed=1`、errors 含「笔记已建但未挂入库」、Notice 同文案、`fileStates.kbAttached=false`；笔记 `7537108801573241` |
+| 双凭据干扰 | `data.json` 的 Client ID / API Key 均非空，但本轮仍走 session，库列表与规则均无 OpenAPI id |
+
+证据 JSON：`docs/evidence/4I-live-kb-routing.json`（`checks` 全为 `true`，含四入口 `entryTargets`）。
+
+本轮新增、需要用户手动删的笔记：
+
+- `7537108793165606` `4I-无规则默认库验收`（已挂「我的知识库」）
+- `7537108801573241` `4I-挂库失败验收`（孤儿笔记，仅用于失败演练）
+
+本轮把 7 个 samples 挂进了 `test` 库，`get_knowledge_list` 因此从 2 条变 9 条；删笔记不会自动删库条目，需在 `test` 库单独移除，或直接删整个 `test` 库。
+
+## 5. 未覆盖 / 风险
+
+- 挂库失败演练用 monkey-patch 让 `add_knowledge` 返回 51，验证的是插件失败分支；真实服务端 51 的返回形状沿用 4H 证据。
 - 4H 已产生的孤儿笔记没有删除接口，仍需用户在 IMA 笔记视图手动清理；本单只防止后续继续产生孤儿。
 - 同名知识库在当前通道有多个时不做自动选择，推送会明确报错并要求重新选库。

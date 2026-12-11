@@ -1,0 +1,396 @@
+{
+  "at": "2026-12-11T10:59:10.766Z",
+  "sessionState": "valid",
+  "route": "session",
+  "kbList": [
+    {
+      "id": "001a49aef2c033ba",
+      "name": "我的知识库"
+    },
+    {
+      "id": "7537096579374155",
+      "name": "test"
+    },
+    {
+      "id": "7537094800987700",
+      "name": "vault"
+    },
+    {
+      "id": "7469055623591423",
+      "name": "我与AI讨论的日志"
+    },
+    {
+      "id": "7452976335558846",
+      "name": "自然语言处理项目"
+    },
+    {
+      "id": "7417034002411051",
+      "name": "人工智能-黑马"
+    },
+    {
+      "id": "7399366100795087",
+      "name": "Python 面试题"
+    }
+  ],
+  "rulesBefore": [
+    {
+      "dirs": [
+        "samples"
+      ],
+      "dir": "samples",
+      "kbId": "ima_kb_0qTezqy4",
+      "kbName": "test",
+      "kbIds": [
+        "ima_kb_0qTezqy4"
+      ],
+      "kbNames": [
+        "test"
+      ],
+      "direction": "push",
+      "time": "",
+      "timerDone": ""
+    }
+  ],
+  "rulesAfter": [
+    {
+      "dirs": [
+        "samples"
+      ],
+      "dir": "samples",
+      "kbId": "7537096579374155",
+      "kbName": "test",
+      "kbIds": [
+        "7537096579374155"
+      ],
+      "kbNames": [
+        "test"
+      ],
+      "direction": "push",
+      "time": "",
+      "timerDone": ""
+    }
+  ],
+  "entries": {
+    "pushCurrent": {
+      "panel": {
+        "msg": "已上传为「B-引用A」",
+        "failed": false
+      },
+      "state": {
+        "noteId": "7537097384677726",
+        "kbId": "7537096579374155",
+        "kbAttached": true,
+        "kbAttachError": "",
+        "uploadedName": "B-引用A.md"
+      }
+    },
+    "pushNow": {
+      "lastPushResult": {
+        "at": 1796986763607,
+        "total": 7,
+        "created": 6,
+        "renamed": 0,
+        "skipped": 1,
+        "conflict": 0,
+        "failed": 0,
+        "errors": []
+      },
+      "states": {
+        "samples/F-自引用.md": {
+          "noteId": "7537097376272206",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "F-自引用.md"
+        },
+        "samples/E-指向不存在目标.md": {
+          "noteId": "7537097376268344",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "E-指向不存在目标.md"
+        },
+        "samples/D2-竖线别名.md": {
+          "noteId": "7537097380486860",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "D2-竖线别名.md"
+        },
+        "samples/D1-方括号[1]#井号.md": {
+          "noteId": "7537097380466494",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "D1-方括号[1]#井号.md"
+        },
+        "samples/C-两条双链加外链.md": {
+          "noteId": "7537097384658394",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "C-两条双链加外链.md"
+        },
+        "samples/B-引用A.md": {
+          "noteId": "7537097384677726",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "B-引用A.md"
+        },
+        "samples/A-目标笔记.md": {
+          "noteId": "7537097388873041",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "A-目标笔记.md"
+        }
+      }
+    },
+    "force": {
+      "lastPushResult": {
+        "at": 1796986767776,
+        "total": 7,
+        "created": 7,
+        "renamed": 0,
+        "skipped": 0,
+        "conflict": 0,
+        "failed": 0,
+        "errors": []
+      },
+      "states": {
+        "samples/F-自引用.md": {
+          "noteId": "7537097376272206",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "F-自引用.md"
+        },
+        "samples/E-指向不存在目标.md": {
+          "noteId": "7537097376268344",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "E-指向不存在目标.md"
+        },
+        "samples/D2-竖线别名.md": {
+          "noteId": "7537097380486860",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "D2-竖线别名.md"
+        },
+        "samples/D1-方括号[1]#井号.md": {
+          "noteId": "7537097380466494",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "D1-方括号[1]#井号.md"
+        },
+        "samples/C-两条双链加外链.md": {
+          "noteId": "7537097384658394",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "C-两条双链加外链.md"
+        },
+        "samples/B-引用A.md": {
+          "noteId": "7537097384677726",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "B-引用A.md"
+        },
+        "samples/A-目标笔记.md": {
+          "noteId": "7537097388873041",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "A-目标笔记.md"
+        }
+      }
+    },
+    "sync": {
+      "panel": {
+        "msg": "同步完成：共 7 个文件，成功 7，失败 0",
+        "failed": false
+      },
+      "states": {
+        "samples/F-自引用.md": {
+          "noteId": "7537097376272206",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "F-自引用.md"
+        },
+        "samples/E-指向不存在目标.md": {
+          "noteId": "7537097376268344",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "E-指向不存在目标.md"
+        },
+        "samples/D2-竖线别名.md": {
+          "noteId": "7537097380486860",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "D2-竖线别名.md"
+        },
+        "samples/D1-方括号[1]#井号.md": {
+          "noteId": "7537097380466494",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "D1-方括号[1]#井号.md"
+        },
+        "samples/C-两条双链加外链.md": {
+          "noteId": "7537097384658394",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "C-两条双链加外链.md"
+        },
+        "samples/B-引用A.md": {
+          "noteId": "7537097384677726",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "B-引用A.md"
+        },
+        "samples/A-目标笔记.md": {
+          "noteId": "7537097388873041",
+          "kbId": "7537096579374155",
+          "kbAttached": true,
+          "kbAttachError": "",
+          "uploadedName": "A-目标笔记.md"
+        }
+      }
+    }
+  },
+  "knowledge": [
+    {
+      "mediaId": "note_cls1_c3cca99d90534b9a14ccd5f3f55606f8_75370973762722067537096579374155",
+      "title": "F-自引用",
+      "mediaType": 11
+    },
+    {
+      "mediaId": "note_cls1_c3cca99d90534b9a14ccd5f3f55606f8_75370973762683447537096579374155",
+      "title": "E-指向不存在目标",
+      "mediaType": 11
+    },
+    {
+      "mediaId": "note_cls1_c3cca99d90534b9a14ccd5f3f55606f8_75370973804868607537096579374155",
+      "title": "D2-竖线别名",
+      "mediaType": 11
+    },
+    {
+      "mediaId": "note_cls1_c3cca99d90534b9a14ccd5f3f55606f8_75370973804664947537096579374155",
+      "title": "D1-方括号[1]#井号",
+      "mediaType": 11
+    },
+    {
+      "mediaId": "note_cls1_c3cca99d90534b9a14ccd5f3f55606f8_75370973846583947537096579374155",
+      "title": "C-两条双链加外链",
+      "mediaType": 11
+    },
+    {
+      "mediaId": "note_cls1_c3cca99d90534b9a14ccd5f3f55606f8_75370973888730417537096579374155",
+      "title": "A-目标笔记",
+      "mediaType": 11
+    },
+    {
+      "mediaId": "note_cls1_c3cca99d90534b9a14ccd5f3f55606f8_75370973846777267537096579374155",
+      "title": "B-引用A",
+      "mediaType": 11
+    },
+    {
+      "mediaId": "note_cls1_c3cca99d90534b9a14ccd5f3f55606f8_75371004129654617537096579374155",
+      "title": "",
+      "mediaType": 11
+    },
+    {
+      "mediaId": "note_cls1_c3cca99d90534b9a14ccd5f3f55606f8_75370989617175437537096579374155",
+      "title": "",
+      "mediaType": 11
+    }
+  ],
+  "defaultPush": {
+    "state": {
+      "noteId": "7537108793165606",
+      "kbId": "001a49aef2c033ba",
+      "kbAttached": true,
+      "kbAttachError": "",
+      "uploadedName": "4I-无规则默认库验收.md"
+    },
+    "notices": [
+      "知识库同步：当前笔记不在同步规则内，将上传到「我的知识库」"
+    ],
+    "panel": {
+      "msg": "已上传为「4I-无规则默认库验收」",
+      "failed": false
+    }
+  },
+  "attachFailure": {
+    "lastPushResult": {
+      "at": 1796986770608,
+      "total": 1,
+      "created": 0,
+      "renamed": 0,
+      "skipped": 0,
+      "conflict": 0,
+      "failed": 1,
+      "errors": [
+        "4I-挂库失败/4I-挂库失败验收.md — 笔记已建但未挂入库（知识库「test」：参数错误（4I 验收模拟））"
+      ]
+    },
+    "notices": [
+      "知识库同步：笔记已建但未挂入库（知识库「test」：参数错误（4I 验收模拟））"
+    ],
+    "state": {
+      "noteId": "7537108801573241",
+      "kbId": "7537096579374155",
+      "kbAttached": false,
+      "kbAttachError": "笔记已建但未挂入库（知识库「test」：参数错误（4I 验收模拟））",
+      "uploadedName": "4I-挂库失败验收.md"
+    },
+    "panel": {
+      "msg": "完成：新增 0 / 换名 0 / 跳过 0 / 失败 1",
+      "failed": true
+    }
+  },
+  "notices": [],
+  "newNotes": [
+    {
+      "noteId": "7537108793165606",
+      "title": "4I-无规则默认库验收",
+      "kind": "无规则默认库"
+    },
+    {
+      "noteId": "7537108801573241",
+      "title": "4I-挂库失败验收",
+      "kind": "挂库失败演练（孤儿）"
+    }
+  ],
+  "errors": [],
+  "targetKb": "7537096579374155",
+  "checks": {
+    "routeIsSession": true,
+    "kbListHasNoOpenApiId": true,
+    "rulesHaveNoOpenApiId": true,
+    "allSampleStatesOnTarget": true,
+    "allSampleAttached": true,
+    "knowledgeSeesB": true,
+    "defaultNoticeHasName": true,
+    "attachFailureCounted": true,
+    "attachFailureNotice": true,
+    "attachFailureState": true,
+    "fourEntriesSameTarget": true
+  },
+  "entryTargets": {
+    "pushCurrent": "7537096579374155",
+    "pushNow": "7537096579374155",
+    "force": "7537096579374155",
+    "sync": "7537096579374155"
+  }
+}
