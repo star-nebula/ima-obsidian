@@ -31,6 +31,261 @@ function __require(from, spec) {
   return mod.exports;
 }
 
+__defs["ima-session.js"] = function (module, exports, require) {
+'use strict';
+
+/*
+  ima 扫码会话（插件内唯一认证主路径）。
+
+  纯逻辑 + 注入式网络：模块不 require('obsidian')，也不碰磁盘。
+  插件侧用 requestUrl + data.json 存储，CLI（tools/ima-login.js）用 fetch + 文件存储，
+  两边共用同一份协议与续期判定，避免行为漂移。
+
+  request(url, {method, headers, body}) -> { status, text(), json(), arrayBuffer() }
+*/
+
+const crypto = require('crypto');
+
+const APPID = 'wx0d63f5de059f1d52';
+const ORIGIN = 'https://ima.qq.com';
+const REFRESH_AHEAD_MS = 5 * 60 * 1000;
+const LOGIN_TIMEOUT_MS = 20 * 60 * 1000;
+
+function err(code, message) {
+  const e = new Error(message || code);
+  e.code = code;
+  return e;
+}
+
+/* 腾讯网关的 bkn: djb2 变体, 取正 31 位 */
+function bkn(s) {
+  let t = 5381;
+  for (const ch of String(s || '')) t += (t << 5) + ch.charCodeAt(0);
+  return t & 2147483647;
+}
+
+function newGuid() {
+  const b = crypto.randomBytes(16);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = b.toString('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+function buildHeaders(session) {
+  return {
+    'x-ima-cookie': [
+      'PLATFORM=H5',
+      'CLIENT-TYPE=3',
+      'WEB-VERSION=999.999.999',
+      `IMA-GUID=${session.guid}`,
+      `IMA-UID=${session.userId}`,
+      `IMA-TOKEN=${session.token}`,
+      `IMA-REFRESH-TOKEN=${session.refreshToken}`,
+      `UID-TYPE=${session.idType}`,
+      `TOKEN-TYPE=${session.tokenType}`
+    ].join('; '),
+    'x-ima-bkn': String(bkn(session.token)),
+    from_browser_ima: '1'
+  };
+}
+
+/* none | valid | refreshable | expired
+   refreshable = access token 即将过期(<=5 分钟)但 refresh token 还活着 */
+function status(session, now) {
+  const t = typeof now === 'number' ? now : Date.now();
+  if (!session || !session.token || !session.refreshToken) return 'none';
+  if (session.refreshExpireAt && t >= session.refreshExpireAt) return 'expired';
+  if (!session.tokenExpireAt) return 'refreshable';
+  return session.tokenExpireAt - t > REFRESH_AHEAD_MS ? 'valid' : 'refreshable';
+}
+
+async function readJson(resp) {
+  try {
+    if (resp && typeof resp.json === 'function') return await resp.json();
+  } catch (e) { /* 非 JSON 响应, 走下面的 text 兜底 */ }
+  try {
+    const txt = resp && typeof resp.text === 'function' ? await resp.text() : '';
+    return JSON.parse(txt);
+  } catch (e) {
+    return {};
+  }
+}
+
+async function refreshSession(session, deps) {
+  const now = deps.now ? deps.now() : Date.now();
+  const resp = await deps.request(ORIGIN + '/cgi-bin/auth_login/refresh', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      user_id: session.userId,
+      refresh_token: session.refreshToken,
+      token_type: session.tokenType
+    })
+  });
+  const j = await readJson(resp);
+  if (!j || j.code !== 0) {
+    throw err('SESSION_EXPIRED', '登录已过期，请重新扫码（' + ((j && (j.code || j.msg)) || 'refresh failed') + '）');
+  }
+  return {
+    ...session,
+    token: j.token,
+    refreshToken: j.refresh_token || session.refreshToken,
+    tokenType: j.token_type != null ? j.token_type : session.tokenType,
+    tokenExpireAt: now + Number(j.token_valid_time || 7200) * 1000,
+    refreshExpireAt: j.refresh_token_valid_time
+      ? now + Number(j.refresh_token_valid_time) * 1000
+      : session.refreshExpireAt
+  };
+}
+
+/* 返回可直接用的会话; 需要续期时返回新对象, 由调用方落盘 */
+async function ensureSession(session, deps) {
+  const st = status(session, deps && deps.now ? deps.now() : Date.now());
+  if (st === 'none') throw err('NO_SESSION', '尚未登录 IMA，请在设置里扫码登录');
+  if (st === 'expired') throw err('SESSION_EXPIRED', '登录已过期，请重新扫码');
+  if (st === 'valid') return session;
+  return refreshSession(session, deps);
+}
+
+/* 内部 CGI: 自动续期 + 200001 限流重试。
+   path 是 /cgi-bin/<前缀>/<动作> 全路径; 笔记接口走 notebook/logic, 知识库/空间接口走另一前缀。
+   返回 { json, session } —— session 可能是续期后的新对象, 调用方负责保存。 */
+async function cgiPost(session, path, body, deps) {
+  let s = await ensureSession(session, deps);
+  const url = ORIGIN + (path.charAt(0) === '/' ? path : '/cgi-bin/' + path);
+  const retries = deps && typeof deps.retries === 'number' ? deps.retries : 2;
+  for (let i = 0; ; i++) {
+    const resp = await deps.request(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...buildHeaders(s) },
+      body: JSON.stringify(body || {})
+    });
+    const j = await readJson(resp);
+    if (j && j.code === 200001 && i < retries) {
+      if (deps.sleep) await deps.sleep(1500 * (i + 1));
+      continue;
+    }
+    /* 401/登录失效类返回: 明确提示重新扫码, 而不是把裸 401 丢给用户 */
+    if (j && (j.code === 401 || j.code === 100001 || j.code === 200002)) {
+      throw err('SESSION_EXPIRED', '登录状态已失效，请重新扫码（' + j.code + '）');
+    }
+    return { json: j, session: s };
+  }
+}
+
+/* 笔记接口便捷入口: action 即 get_doc / set_doc / add_doc 等 */
+function cgiCall(session, action, body, deps) {
+  return cgiPost(session, '/cgi-bin/notebook/logic/' + action, body, deps);
+}
+
+/* 扫码登录: 拉微信二维码 -> 轮询 -> 换 token。
+   deps.onQr({uuid, png: Buffer}) 由调用方把二维码显示在自己的界面里;
+   二维码不落盘、不进日志、不经过聊天转发。 */
+async function startLogin(deps) {
+  const timeoutMs = deps.timeoutMs || LOGIN_TIMEOUT_MS;
+  const sleep = deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const state = 'ima' + Date.now();
+  const redirect = encodeURIComponent('https://ima.qq.com/login/');
+  const qrUrl = 'https://open.weixin.qq.com/connect/qrconnect?appid=' + APPID +
+    '&redirect_uri=' + redirect +
+    '&response_type=code&scope=snsapi_login&state=' + state + '&lang=cn&styletype=1&stylelite=1';
+
+  const page = await deps.request(qrUrl, {
+    method: 'GET',
+    headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120 Safari/537.36' }
+  });
+  const html = typeof page.text === 'function' ? await page.text() : '';
+  const m = html.match(/\/connect\/qrcode\/([A-Za-z0-9_-]+)/);
+  if (!m) throw err('QR_FAILED', '无法获取二维码，请稍后重试');
+  const uuid = m[1];
+
+  const img = await deps.request('https://open.weixin.qq.com/connect/qrcode/' + uuid, {
+    method: 'GET',
+    headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://open.weixin.qq.com/connect/qrconnect' }
+  });
+  const png = Buffer.from(await img.arrayBuffer());
+  if (!png.length) throw err('QR_FAILED', '二维码图片为空，请重试');
+  if (deps.onQr) deps.onQr({ uuid, png });
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (deps.shouldStop && deps.shouldStop()) throw err('QR_CANCELLED', '已取消扫码');
+    let txt = '';
+    try {
+      const p = await deps.request(
+        'https://long.open.weixin.qq.com/connect/l/qrconnect?uuid=' + uuid + '&_=' + Date.now(),
+        { method: 'GET', headers: { 'user-agent': 'Mozilla/5.0' } }
+      );
+      txt = typeof p.text === 'function' ? await p.text() : '';
+    } catch (e) {
+      await sleep(2000);
+      continue;
+    }
+    const code = (txt.match(/wx_code='([^']*)'/) || [])[1] || '';
+    const errcode = (txt.match(/wx_errcode=(\d+)/) || [])[1] || '';
+    if (errcode === '666') throw err('QR_EXPIRED', '二维码已过期，请重新生成');
+    if (errcode === '408' && deps.onScanned) deps.onScanned();
+    if (errcode === '405' && code) {
+      const now = deps.now ? deps.now() : Date.now();
+      const guid = newGuid();
+      const resp = await deps.request(ORIGIN + '/cgi-bin/auth_login/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          account_type: 2, code, auth_appid: APPID,
+          client_info: { guid, platform: 4, qimei36: '' }
+        })
+      });
+      const j = await readJson(resp);
+      if (!j || j.code !== 0) throw err('LOGIN_FAILED', '登录失败：' + ((j && (j.msg || j.code)) || 'unknown'));
+      return {
+        guid,
+        userId: j.user_id,
+        token: j.token,
+        refreshToken: j.refresh_token,
+        tokenType: j.token_type,
+        idType: j.id_type,
+        tokenExpireAt: now + Number(j.token_valid_time) * 1000,
+        refreshExpireAt: now + Number(j.refresh_token_valid_time) * 1000,
+        loggedInAt: now
+      };
+    }
+    await sleep(2000);
+  }
+  throw err('QR_TIMEOUT', '二维码等待超时，请重新生成');
+}
+
+/* 设置页展示用: 不暴露 token, 只给可读状态 */
+function describe(session, now) {
+  const st = status(session, now);
+  if (st === 'none') return { state: 'none', text: '未登录' };
+  const t = typeof now === 'number' ? now : Date.now();
+  const mins = Math.max(0, Math.round(((session.tokenExpireAt || 0) - t) / 60000));
+  const days = Math.max(0, Math.round(((session.refreshExpireAt || 0) - t) / 86400000));
+  if (st === 'expired') return { state: 'expired', text: '登录已过期，请重新扫码' };
+  return {
+    state: st,
+    text: (st === 'refreshable' ? '登录有效（将自动续期）' : '已登录') +
+      '：uid ' + session.userId + '，access 约 ' + mins + ' 分钟，续期窗口约 ' + days + ' 天'
+  };
+}
+
+/* 两套凭据并存时的优先级: 会话优先, 其次 OpenAPI, 都没有 -> none。
+   内联引用(add_doc/set_doc)只有会话能做, 所以会话永远排第一。 */
+function chooseAuth(sessionState, hasApi) {
+  if (sessionState === 'valid' || sessionState === 'refreshable') return 'session';
+  if (hasApi) return 'openapi';
+  return 'none';
+}
+
+module.exports = {
+  APPID, ORIGIN, REFRESH_AHEAD_MS,
+  bkn, newGuid, buildHeaders, status, refreshSession, ensureSession,
+  cgiPost, cgiCall, startLogin, describe, chooseAuth
+};
+};
+
 __defs["main.js"] = function (module, exports, require) {
 'use strict';
 /*
@@ -99,6 +354,7 @@ const nodePath = require('path');
 const noteIndexLib = require('./note-index.js');
 const notePull = require('./note-pull.js');
 const notePush = require('./note-push.js');
+const imaSession = require('./ima-session.js');
 
 const BASE = 'https://ima.qq.com';
 const TIMEOUT_MS = 30000;
@@ -201,6 +457,8 @@ function bufHash(data) {
 const DEFAULT_SETTINGS = {
   clientId: '',
   apiKey: '',
+  /* 扫码会话: 插件内唯一认证主路径(内联引用只能走会话); 存 data.json, 不进仓 */
+  imaSession: null,
   whitelist: '',           // Obsidian 目录白名单, 一行一个文件夹名
   targetKbId: '',          // 遗留字段: 仅迁移旧白名单时读取一次; 业务隐患②后不再作为推送兜底目标
   targetKbName: '',
@@ -894,6 +1152,14 @@ class ImaPushPlugin extends Plugin {
     this._stallWarned = false;
     this._gitWarned = false;
     this.api = new ImaApi(this.settings.clientId, this.settings.apiKey, this.pluginVersion());
+
+    /* 启动续期: 会话存在就后台续一次, 过期只提示一次; 不阻塞插件加载 */
+    if (this.settings.imaSession) {
+      this.ensureImaSession().catch((e) => {
+        if (e && (e.code === 'SESSION_EXPIRED' || e.code === 'NO_SESSION'))
+          new Notice('IMA 登录已过期，请到设置里重新扫码');
+      });
+    }
 
     /* 状态栏(右下角)面板: [杨宇轩 ↑↓] 单按钮 + 进度条, 点击双向同步 */
     const statusItem = this.addStatusBarItem();
@@ -1676,7 +1942,7 @@ class ImaPushPlugin extends Plugin {
           /* 笔记通道: fmt2 -> [[双链]] -> 落盘; 冲突不覆盖, 与文件通道同一条纪律 */
           if (!this._noteIndex) this._noteIndex = await this.loadNoteIndex();
           const r = await notePull.pullNoteFile({
-            getFmt2: (noteId) => this.api.getDocContent(noteId, 2),
+            getFmt2: (noteId) => this.getNoteFmt2(noteId),
             /* 先查 frontmatter 索引(改名后仍准), miss 时退回推送记录里的本地路径 */
             index: notePull.composeIndex(
               this._noteIndex,
@@ -1872,14 +2138,125 @@ class ImaPushPlugin extends Plugin {
   /* ---------- 推送侧: [[双链]] -> inline_link (内部 CGI) ----------
      仅当正文含 [[双链]] 时启用; 其余笔记仍走 import_doc 老路径, 行为不变。
      双链目标必须是 ima 侧已有笔记(本地有 ima_note_id 或曾推送过), 否则保留原文纯文本。 */
-  requireImaLogin() {
-    if (this._imaLogin) return this._imaLogin;
-    try {
-      this._imaLogin = require('./tools/ima-login.js');
-    } catch (e) {
-      throw new Error('未找到登录工具 tools/ima-login.js, 请先在仓库目录运行 node tools/ima-login.js login 扫码');
+  /* ---------- 认证: 扫码会话优先 (2026-12-11 / 4E) ----------
+     内联引用只能走内部 CGI, 而 CGI 只认扫码会话; OpenAPI 仅作无会话时的老路径。
+     会话存在 data.json, 启动时后台续期, 过期时给明确的重扫提示。 */
+  imaRequest(url, opts) {
+    const o = opts || {};
+    return requestUrl({
+      url: url,
+      method: o.method || 'GET',
+      headers: o.headers || {},
+      body: o.body,
+      throw: false
+    }).then((r) => ({
+      status: r.status,
+      text: async () => r.text,
+      json: async () => { try { return JSON.parse(r.text); } catch (e) { return {}; } },
+      arrayBuffer: async () => r.arrayBuffer
+    }));
+  }
+
+  sessionState() {
+    return imaSession.status(this.settings.imaSession);
+  }
+
+  /* 需要时自动续期; 续期结果立刻落盘, 不把新 token 只留在内存 */
+  async ensureImaSession() {
+    const before = this.settings.imaSession;
+    const next = await imaSession.ensureSession(before, { request: (u, o) => this.imaRequest(u, o) });
+    if (next !== before) {
+      this.settings.imaSession = next;
+      await this.saveSettings();
     }
-    return this._imaLogin;
+    return next;
+  }
+
+  /* 内部 CGI 调用: 会话缺失/过期时抛出带「重新扫码」的可读错误 */
+  async imaCgi(action, body) {
+    return this.imaCgiPath('/cgi-bin/notebook/logic/' + action, body);
+  }
+
+  /* 任意前缀的内部 CGI(知识库列表走 knowledge_tab_reader, 空间配额走 space) */
+  async imaCgiPath(path, body) {
+    const r = await imaSession.cgiPost(this.settings.imaSession, path, body, {
+      request: (u, o) => this.imaRequest(u, o),
+      sleep: (ms) => new Promise((x) => setTimeout(x, ms))
+    });
+    if (r.session !== this.settings.imaSession) {
+      this.settings.imaSession = r.session;
+      await this.saveSettings();
+    }
+    return r.json;
+  }
+
+  /* 会话下的知识库列表: 无 OpenAPI 凭据时, 规则/推送就靠它拿到可以写入的库 id */
+  async listSessionKbs() {
+    if (this._sessionKbs) return this._sessionKbs;
+    const j = await this.imaCgiPath('/cgi-bin/knowledge_tab_reader/get_addable_knowledge_base_list', {
+      limit: 50, cursor: '', mediaType: 11, supportTypes: [1, 2, 3, 4]
+    });
+    if (!j || j.code !== 0) {
+      const e = new Error('拉取知识库列表失败：' + ((j && j.msg) || ('code ' + (j && j.code))));
+      e.code = 'KB_LIST_FAILED';
+      throw e;
+    }
+    const list = (j.addable_knowledge_base_list || []).map((k) => ({ id: String(k.id || ''), name: k.name || String(k.id || '') }))
+      .filter((k) => k.id);
+    this._sessionKbs = list;
+    return list;
+  }
+
+  /* 笔记 id -> 知识库条目(add_knowledge)。note 先由 add_doc 落成笔记, 再挂库;
+     失败只记警告: 笔记本身已经存在, 不该因此把推送判失败 */
+  async attachNoteToKb(noteId, kbId) {
+    if (!noteId || !kbId) return false;
+    try {
+      const j = await this.imaCgiPath('/cgi-bin/knowledge_tab_writer/add_knowledge', {
+        media_type: 11,
+        knowledge_base_id: String(kbId),
+        note_info: { note_id: String(noteId) }
+      });
+      if (!j || j.code !== 0) {
+        console.warn('[ima-push] 笔记 ' + noteId + ' 加入知识库 ' + kbId + ' 失败:', j && j.code, j && j.msg);
+        return false;
+      }
+      return true;
+    } catch (e) {
+      console.warn('[ima-push] 笔记 ' + noteId + ' 加入知识库 ' + kbId + ' 出错:', e && e.message);
+      return false;
+    }
+  }
+
+  /* 拉取正文: 有会话走内部 get_doc(fmt2), 否则退回 OpenAPI */
+  async getNoteFmt2(noteId) {
+    const st = this.sessionState();
+    const hasApi = !!(this.settings.clientId && this.settings.apiKey);
+    const route = imaSession.chooseAuth(st, hasApi);
+    if (route === 'none') {
+      const e = new Error(st === 'expired'
+        ? 'IMA 登录已过期，请到 设置 → IMA 知识库同步 → 扫码登录'
+        : '尚未登录 IMA，请到 设置 → IMA 知识库同步 → 扫码登录');
+      e.code = st === 'expired' ? 'SESSION_EXPIRED' : 'NO_SESSION';
+      throw e;
+    }
+    if (route === 'session') {
+      try {
+        /* op 必须带: 不带 op 时服务端对这类笔记直接回 100006「doc is delete」, 正文读不到 */
+        const res = await this.imaCgi('get_doc', { docid: String(noteId), op: notePush.OP_ALL });
+        if (res && res.code === 0) {
+          const wrap = res.doc_info && res.doc_info.content_info && res.doc_info.content_info.content_info;
+          return (wrap && wrap.content) || '';
+        }
+        const e = new Error('IMA 拉取失败：' + ((res && (res.msg || res.code)) || '未知错误'));
+        e.code = 'CGI_FAILED';
+        if (!hasApi) throw e;
+      } catch (e) {
+        /* 没有 OpenAPI 兜底时, 把会话/网络错误原样抛给用户(文案已含重新扫码) */
+        if (!hasApi) throw e;
+      }
+    }
+    return this.api.getDocContent(noteId, 2);
   }
 
   /* 冲突防护记录: docId -> 上次推送读回的正文指纹, 存 %LOCALAPPDATA%\ima-obsidian
@@ -1934,11 +2311,10 @@ class ImaPushPlugin extends Plugin {
       || noteIndexLib.frontmatterField(rawMd, noteIndexLib.FM_KEY)
       || '';
     const map = await this.preparePushLinks(body, file.path);
-    const imaLogin = this.requireImaLogin();
     let r;
     try {
       r = await notePush.pushNote({
-        call: (action, payload) => imaLogin.call(action, payload),
+        call: (action, payload) => this.imaCgi(action, payload),
         markdown: body,
         title: title,
         resolve: (t) => map.get(t) || null,
@@ -1948,8 +2324,8 @@ class ImaPushPlugin extends Plugin {
         guard: this.pushGuard()
       });
     } catch (e) {
-      if (/NO_SESSION/.test(safeErrMsg(e)))
-        throw new Error('ima 登录会话缺失或过期, 请先运行 node tools/ima-login.js login 扫码');
+      if (e && (e.code === 'NO_SESSION' || e.code === 'SESSION_EXPIRED'))
+        throw new Error('IMA 登录会话缺失或过期，请在 设置 → IMA 知识库同步 → 扫码登录');
       throw e;
     }
     if (r.unresolved.length)
@@ -1962,6 +2338,9 @@ class ImaPushPlugin extends Plugin {
       console.warn('[ima-push] 冲突防护记录写入失败, 下次推送会按冲突处理:', r.recordError);
     if (st && st.mediaId && !existingId)
       console.warn('[ima-push] ' + file.path + ' 此前以 md 导入, 改为笔记后会新增一条同名笔记, 旧条目需手动删除');
+
+    /* 新建的笔记默认在 IMA 笔记空间; 选了目标库就顺手挂进去(失败不改判推送结果) */
+    if (r.mode === 'add' && kbId) await this.attachNoteToKb(r.noteId, kbId);
 
     this.settings.fileStates[file.path] = {
       pushHash: hash,
@@ -1980,7 +2359,8 @@ class ImaPushPlugin extends Plugin {
      preHash: R-06 调用方(推送比对阶段)已按同一口径(stripFrontmatter 后正文)算好的 hash, 命中时跳过重复计算 */
   async pushFile(file, force, saveNow, preHash) {
     /* 防御性校验: 调用方(pushAll/processPushFiles/命令面板)已按规则过滤, 此处兜底防越权调用 */
-    if (!this.inPushScope(file.path)) return { result: 'skipped' };
+    const inScope = this.inPushScope(file.path);
+    if (!inScope && !this._sessionDefaultPush) return { result: 'skipped' };
     const info = fileTypeInfo(file.name);
     if (!info) return { result: 'skipped' };   // 不认识的扩展名, 跳过
     let rawMd = null;
@@ -2001,8 +2381,19 @@ class ImaPushPlugin extends Plugin {
         throw new Error('超出 IMA 大小上限 ' + Math.round(limit / MB) + 'MB');
     }
     const st = this.settings.fileStates[file.path];
-    const { kbId } = this.resolvePushKb(file.path);
-    if (!kbId) return { result: 'skipped' };   // 该文件未匹配到任何目标库(无映射且无默认库)
+    let kbId = this.resolvePushKb(file.path).kbId;
+    /* 无同步规则只放行一种情况: 用户显式「Push 当前笔记」+ 已扫码登录 + 正文含 [[双链]]
+       目标库取会话列表的第一个可写库(通常是「我的知识库」);
+       批量/定时同步永远不放行, 保持「未命中规则不上传」的原判据 */
+    if (!kbId) {
+      if (!this._sessionDefaultPush || info.media_type !== MEDIA_TYPE_MD) return { result: 'skipped' };
+      if (rawMd === null) rawMd = await vaultIO(this.app.vault.cachedRead(file), '读取 ' + file.name);
+      if (!notePush.hasWikilinks(stripFrontmatter(rawMd))) return { result: 'skipped' };
+      if (!this.settings.imaSession) return { result: 'skipped' };
+      const kbs = await this.listSessionKbs();
+      if (!kbs.length) throw new Error('这个 IMA 账号下没有可写入的知识库，请先在 IMA 里建一个');
+      kbId = kbs[0].id;
+    }
 
     if (!force && st && st.pushHash === h && st.kbId === kbId) return { result: 'skipped' };
 
@@ -2010,8 +2401,18 @@ class ImaPushPlugin extends Plugin {
     if (info.media_type === MEDIA_TYPE_MD) {
       if (rawMd === null) rawMd = await vaultIO(this.app.vault.cachedRead(file), '读取 ' + file.name);
       const body = stripFrontmatter(rawMd);
-      if (notePush.hasWikilinks(body))
-        return await this.pushLinkedNote(file, rawMd, body, h, kbId, st, saveNow);
+      if (notePush.hasWikilinks(body)) {
+        const route = imaSession.chooseAuth(this.sessionState(), !!(this.settings.clientId && this.settings.apiKey));
+        if (route === 'session')
+          return await this.pushLinkedNote(file, rawMd, body, h, kbId, st, saveNow);
+        if (route === 'none') {
+          const e = new Error('这篇笔记含 [[双链]]，需要先在 设置 → IMA 知识库同步 → 扫码登录');
+          e.code = 'NO_SESSION';
+          throw e;
+        }
+        /* 有 OpenAPI 但没有会话: 退回 import_doc 纯文本, 双链会退化成文字 */
+        console.warn('[ima-push] 无扫码会话，' + file.path + ' 的双链将按纯文本导入（import_doc）');
+      }
     }
 
     /* 1. 同名检查 + 候选名: A.ext, A(1).ext ... A(20).ext, 批量查一次, 取第一个空闲 */
@@ -2062,20 +2463,25 @@ class ImaPushPlugin extends Plugin {
     const file = this.app.workspace.getActiveFile();
     if (!file) { new Notice('知识库同步：当前没有打开的笔记'); return; }
     if (this.settings.enablePush === false) { new Notice('知识库同步：上传方向已被开关关闭，如需上传请在设置里开启'); return; }
-    if (!this.inPushScope(file.path)) { new Notice('知识库同步：当前笔记不在任何同步规则的目录里'); return; }
+    const inScope = this.inPushScope(file.path);
+    /* 扫码会话下允许零规则推送: 含 [[双链]] 的笔记写进 IMA 默认空间, 否则仍按原提示拒绝 */
+    if (!inScope && !this.settings.imaSession) { new Notice('知识库同步：当前笔记不在任何同步规则的目录里'); return; }
     if (this.running) { this.busyNotice(); return; }
     this.beginRun('上传当前笔记');
     this.panel.start(1, '上传中');
     try {
+      this._sessionDefaultPush = !inScope;
       this.panel.update(0, 1, file.name);
       const r = await this.pushFile(file, false, true);
       this.panel.update(1, 1, file.name);
-      if (r.result === 'skipped') this.panel.finish('内容没变，已跳过', false);
+      if (r.result === 'skipped')
+        this.panel.finish(inScope ? '内容没变，已跳过' : '当前笔记不含 [[双链]]，且没有同步规则指向它，未上传', false);
       else this.panel.finish('已上传为「' + r.name + '」', false);
     } catch (err) {
       this.panel.finish('上传失败：' + safeErrMsg(err), true);
       console.error('[ima-push]', err);
     } finally {
+      this._sessionDefaultPush = false;
       this._pushFiles = null;
       this.endRun();
     }
@@ -2324,6 +2730,75 @@ class KbPickerModal extends Modal {
 
 /* ---------- settings tab ---------- */
 
+/* 扫码登录弹窗: 二维码在 Obsidian 界面里直接显示, 不落盘、不经过聊天转发。
+   关闭弹窗即停止轮询; 重新生成会作废旧二维码。 */
+class ImaQrLoginModal extends Modal {
+  constructor(app, plugin, onLogin) {
+    super(app);
+    this.plugin = plugin;
+    this.onLogin = onLogin;
+    this.closed = false;
+    this.attempt = 0;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl('h3', { text: '扫码登录 IMA' });
+    contentEl.createEl('p', {
+      text: '用微信扫描下方二维码并在手机上确认。二维码只显示在这个窗口里，不会保存到文件。'
+    });
+    const box = contentEl.createDiv();
+    box.style.cssText = 'display:flex;justify-content:center;margin:12px 0;';
+    const img = box.createEl('img');
+    img.style.cssText = 'width:220px;height:220px;image-rendering:pixelated;background:#fff;padding:8px;border-radius:8px;';
+    const status = contentEl.createEl('p', { text: '正在获取二维码…' });
+    status.style.cssText = 'text-align:center;color:var(--text-muted);min-height:1.4em;';
+    const btns = contentEl.createDiv();
+    btns.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;';
+    const retry = btns.createEl('button', { text: '重新生成' });
+    const cancel = btns.createEl('button', { text: '取消' });
+    cancel.onclick = () => this.close();
+    retry.onclick = () => this.run(img, status);
+    this.run(img, status);
+  }
+
+  async run(img, status) {
+    const mine = ++this.attempt;
+    status.setText('正在获取二维码…');
+    try {
+      const s = await imaSession.startLogin({
+        request: (u, o) => this.plugin.imaRequest(u, o),
+        shouldStop: () => this.closed || mine !== this.attempt,
+        onQr: (q) => {
+          if (this.closed || mine !== this.attempt) return;
+          img.src = 'data:image/png;base64,' + Buffer.from(q.png).toString('base64');
+          status.setText('等待扫码…');
+        },
+        onScanned: () => {
+          if (this.closed || mine !== this.attempt) return;
+          status.setText('已扫码，请在手机上确认…');
+        }
+      });
+      if (this.closed || mine !== this.attempt) return;
+      this.plugin.settings.imaSession = s;
+      await this.plugin.saveSettings();
+      new Notice('IMA 登录成功');
+      /* 登完要让设置页立刻从「未登录」翻成已登录态, 否则用户以为没生效 */
+      if (typeof this.onLogin === 'function') this.onLogin();
+      this.close();
+    } catch (e) {
+      if (this.closed || mine !== this.attempt) return;
+      status.setText('登录失败：' + safeErrMsg(e));
+    }
+  }
+
+  onClose() {
+    this.closed = true;
+    this.contentEl.empty();
+  }
+}
+
 class ImaPushSettingTab extends PluginSettingTab {
   constructor(app, plugin) { super(app, plugin); this.plugin = plugin; this.kbList = null; this._kbTried = false; }
 
@@ -2338,12 +2813,39 @@ class ImaPushSettingTab extends PluginSettingTab {
         .then(list => { this.kbList = list || []; this.display(); })
         .catch(() => { /* 静默: 凭据无效时列表为空, 点「测试连接」会给出明确报错 */ });
     }
+    /* 只有扫码会话时: 知识库列表从会话接口取, 否则规则表里的库下拉是空的, 用户没法选目标库 */
+    else if (!this.kbList && !this._kbTried && this.plugin.settings.imaSession) {
+      this._kbTried = true;
+      this.plugin.listSessionKbs()
+        .then(list => { if (list && list.length) { this.kbList = list; this.display(); } })
+        .catch(() => { /* 静默: 会话过期时由上方登录行给出提示 */ });
+    }
     containerEl.empty();
     containerEl.createEl('h2', { text: 'IMA 知识库同步设置（Obsidian ↔ IMA 双向）' });
     /* 版本号/署名不放插件列表(会被截断), 改在设置页顶部以弱化小字展示 */
     const _ver = (this.plugin.manifest && this.plugin.manifest.version) || '';
     if (_ver) containerEl.createEl('div', { text: 'v' + _ver + '　作者:杨宇轩' })
       .style.cssText = 'color:var(--text-muted);font-size:0.8em;margin:-10px 0 12px;';
+
+    /* 认证主路径: 扫码会话。内联引用(add_doc/set_doc)只能走它, OpenAPI 仅作无会话时的老路径 */
+    const sessDesc = imaSession.describe(this.plugin.settings.imaSession);
+    const sessSetting = new Setting(containerEl)
+      .setName('IMA 账号（扫码登录）')
+      .setDesc(sessDesc.text + '　推送带 [[双链]] 的笔记、拉取内部笔记都依赖这个会话，不需要开放平台凭据。');
+    sessSetting.addButton(b => b
+      .setButtonText(sessDesc.state === 'none' || sessDesc.state === 'expired' ? '扫码登录' : '重新扫码')
+      .setCta()
+      .onClick(() => new ImaQrLoginModal(this.app, this.plugin, () => this.display()).open()));
+    if (sessDesc.state !== 'none') {
+      sessSetting.addButton(b => b
+        .setButtonText('退出登录')
+        .onClick(async () => {
+          this.plugin.settings.imaSession = null;
+          await this.plugin.saveSettings();
+          new Notice('已退出 IMA 登录');
+          this.display();
+        }));
+    }
 
     new Setting(containerEl).setName('Client ID').addText(t => t
       .setPlaceholder('ima OpenAPI Client ID')
@@ -3938,207 +4440,6 @@ module.exports = {
   stampOf: stampOf,
   safeTitle: safeTitle
 };
-};
-
-__defs["tools/ima-login.js"] = function (module, exports, require) {
-'use strict';
-
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const crypto = require('crypto');
-
-const APPID = 'wx0d63f5de059f1d52';
-const ORIGIN = 'https://ima.qq.com';
-const STORE_DIR = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'ima-obsidian');
-const STORE_FILE = path.join(STORE_DIR, 'session.json');
-
-function bkn(s) {
-  let t = 5381;
-  for (const ch of s) t += (t << 5) + ch.charCodeAt(0);
-  return t & 2147483647;
-}
-
-function newGuid() {
-  const b = crypto.randomBytes(16);
-  b[6] = (b[6] & 0x0f) | 0x40;
-  b[8] = (b[8] & 0x3f) | 0x80;
-  const h = b.toString('hex');
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-}
-
-function readSession() {
-  try { return JSON.parse(fs.readFileSync(STORE_FILE, 'utf8')); } catch { return null; }
-}
-
-function writeSession(s) {
-  fs.mkdirSync(STORE_DIR, { recursive: true });
-  fs.writeFileSync(STORE_FILE, JSON.stringify(s, null, 2), { mode: 0o600 });
-}
-
-function headers(s) {
-  return {
-    'x-ima-cookie': [
-      'PLATFORM=H5',
-      'CLIENT-TYPE=3',
-      'WEB-VERSION=999.999.999',
-      `IMA-GUID=${s.guid}`,
-      `IMA-UID=${s.userId}`,
-      `IMA-TOKEN=${s.token}`,
-      `IMA-REFRESH-TOKEN=${s.refreshToken}`,
-      `UID-TYPE=${s.idType}`,
-      `TOKEN-TYPE=${s.tokenType}`
-    ].join('; '),
-    'x-ima-bkn': String(bkn(s.token)),
-    from_browser_ima: '1'
-  };
-}
-
-async function exchange(code, guid) {
-  const r = await fetch(`${ORIGIN}/cgi-bin/auth_login/login`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      account_type: 2, code, auth_appid: APPID,
-      client_info: { guid, platform: 4, qimei36: '' }
-    })
-  });
-  const j = await r.json();
-  if (j.code !== 0) throw new Error(`login failed: ${j.code} ${j.msg}`);
-  const now = Date.now();
-  return {
-    guid,
-    userId: j.user_id,
-    token: j.token,
-    refreshToken: j.refresh_token,
-    tokenType: j.token_type,
-    idType: j.id_type,
-    tokenExpireAt: now + Number(j.token_valid_time) * 1000,
-    refreshExpireAt: now + Number(j.refresh_token_valid_time) * 1000
-  };
-}
-
-async function refresh(s) {
-  const r = await fetch(`${ORIGIN}/cgi-bin/auth_login/refresh`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ user_id: s.userId, refresh_token: s.refreshToken, token_type: s.tokenType })
-  });
-  const j = await r.json();
-  if (j.code !== 0) throw new Error(`refresh failed: ${j.code} ${j.msg}`);
-  const now = Date.now();
-  const next = {
-    ...s,
-    token: j.token,
-    refreshToken: j.refresh_token || s.refreshToken,
-    tokenType: j.token_type ?? s.tokenType,
-    tokenExpireAt: now + Number(j.token_valid_time || 7200) * 1000,
-    refreshExpireAt: j.refresh_token_valid_time ? now + Number(j.refresh_token_valid_time) * 1000 : s.refreshExpireAt
-  };
-  writeSession(next);
-  return next;
-}
-
-async function ensure() {
-  const s = readSession();
-  if (!s) throw new Error('NO_SESSION');
-  if (s.tokenExpireAt - Date.now() > 5 * 60 * 1000) return s;
-  return refresh(s);
-}
-
-async function call(action, body) {
-  const s = await ensure();
-  const url = `${ORIGIN}/cgi-bin/notebook/logic/${action}`;
-  for (let i = 0; i < 3; i++) {
-    const r = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...headers(s) },
-      body: JSON.stringify(body || {})
-    });
-    const txt = await r.text();
-    let j; try { j = JSON.parse(txt); } catch { j = { raw: txt }; }
-    if (j && j.code === 200001 && i < 2) { await new Promise(x => setTimeout(x, 1500 * (i + 1))); continue; }
-    return j;
-  }
-}
-
-async function login({ qrOut = 'qr.png', timeoutMs = 20 * 60 * 1000, onQr } = {}) {
-  const state = 'ima' + Date.now();
-  const redirect = encodeURIComponent('https://ima.qq.com/login/');
-  const u = `https://open.weixin.qq.com/connect/qrconnect?appid=${APPID}&redirect_uri=${redirect}&response_type=code&scope=snsapi_login&state=${state}&lang=cn&styletype=1&stylelite=1`;
-  const r = await fetch(u, { headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120 Safari/537.36' } });
-  const html = await r.text();
-  const m = html.match(/\/connect\/qrcode\/([A-Za-z0-9_-]+)/);
-  if (!m) throw new Error('NO_UUID');
-  const uuid = m[1];
-  const img = await fetch(`https://open.weixin.qq.com/connect/qrcode/${uuid}`, {
-    headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://open.weixin.qq.com/connect/qrconnect' }
-  });
-  const buf = Buffer.from(await img.arrayBuffer());
-  fs.writeFileSync(qrOut, buf);
-  if (onQr) onQr({ uuid, file: qrOut, bytes: buf.length });
-
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    let txt = '';
-    try {
-      const p = await fetch(`https://long.open.weixin.qq.com/connect/l/qrconnect?uuid=${uuid}&_=${Date.now()}`, {
-        headers: { 'user-agent': 'Mozilla/5.0' }
-      });
-      txt = await p.text();
-    } catch {
-      await new Promise(x => setTimeout(x, 2000));
-      continue;
-    }
-    const code = (txt.match(/wx_code='([^']*)'/) || [])[1] || '';
-    const err = (txt.match(/wx_errcode=(\d+)/) || [])[1] || '?';
-    if (err === '666') throw new Error('QR_EXPIRED');
-    if (err === '405' && code) {
-      const s = await exchange(code, newGuid());
-      writeSession(s);
-      return s;
-    }
-  }
-  throw new Error('QR_TIMEOUT');
-}
-
-module.exports = { login, refresh, ensure, call, headers, readSession, writeSession, STORE_FILE };
-
-if (require.main === module) {
-  const [cmd, ...rest] = process.argv.slice(2);
-  (async () => {
-    if (cmd === 'status') {
-      const s = readSession();
-      if (!s) return console.log(JSON.stringify({ session: false }));
-      return console.log(JSON.stringify({
-        session: true,
-        userId: s.userId,
-        tokenExpiresInSec: Math.round((s.tokenExpireAt - Date.now()) / 1000),
-        refreshExpiresInSec: Math.round((s.refreshExpireAt - Date.now()) / 1000),
-        store: STORE_FILE
-      }, null, 2));
-    }
-    if (cmd === 'login') {
-      const s = await login({ qrOut: rest[0] || 'qr.png', onQr: (q) => console.error(`QR_READY ${q.uuid} ${q.bytes}B ${q.file}`) });
-      return console.log(JSON.stringify({ ok: true, userId: s.userId, tokenExpiresInSec: Math.round((s.tokenExpireAt - Date.now()) / 1000) }));
-    }
-    if (cmd === 'refresh') {
-      const s = readSession();
-      if (!s) throw new Error('NO_SESSION');
-      const n = await refresh(s);
-      return console.log(JSON.stringify({ ok: true, tokenExpiresInSec: Math.round((n.tokenExpireAt - Date.now()) / 1000) }));
-    }
-    if (cmd === 'call') {
-      const action = rest[0];
-      let raw = rest[1] || '{}';
-      if (!raw.trim().startsWith('{')) raw = fs.readFileSync(raw, 'utf8');
-      const body = JSON.parse(raw);
-      return console.log(JSON.stringify(await call(action, body)));
-    }
-    console.error('usage: ima-login.js status|login [qrOut]|refresh|call <action> [json]');
-    process.exit(2);
-  })().catch(e => { console.error(JSON.stringify({ ok: false, error: e.message })); process.exit(1); });
-}
 };
 
 module.exports = __require("bundle.js", "./main.js");

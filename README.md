@@ -79,6 +79,7 @@
 
 ```
 main.js          # 开发入口（多文件源码，不能单独安装）
+ima-session.js   # 扫码会话：登录、续期、内部 CGI、优先级
 note-link.js     # 双链还原/构造
 note-index.js    # docId -> 本地路径索引
 note-pull.js     # 笔记拉取（fmt2 -> markdown）

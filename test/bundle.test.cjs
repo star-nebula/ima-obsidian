@@ -62,7 +62,7 @@ test('发布包: 每个本地 require 都能在包内解析到, 不会去磁盘�
       assert.ok(resolve(headers[i][1], m[1]), headers[i][1] + ' 的依赖 ' + m[1] + ' 不在包里');
     }
   }
-  assert.ok(names.has('tools/ima-login.js'));
+  assert.ok(names.has('ima-session.js'));
 });
 
 test('发布包: dist 与源码一致, 三件套齐全', () => {
@@ -80,12 +80,12 @@ test('发布包: 打包进来的模块数与依赖清单一致', () => {
   const src = fs.readFileSync(BUNDLE, 'utf8');
   const names = [...src.matchAll(/__defs\["([^"]+)"\] = function/g)].map((m) => m[1]).sort();
   assert.deepStrictEqual(names, [
+    'ima-session.js',
     'main.js',
     'note-index.js',
     'note-link.js',
     'note-pull.js',
     'note-push.js',
-    'push-records.js',
-    'tools/ima-login.js'
+    'push-records.js'
   ]);
 });

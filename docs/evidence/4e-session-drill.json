@@ -1,0 +1,25 @@
+﻿{
+  "at": "2026-12-11",
+  "env": "dist 3 files in empty vault, isolated profile, no Client ID / API Key",
+  "loggedInUid": "001a49aef2c033ba",
+  "kbId": "001a49aef2c033ba",
+  "kbName": "我的知识库",
+  "pushed": [
+    { "file": "4E验收-目标笔记.md", "noteId": "7537000244600630", "mode": "add" },
+    { "file": "4E验收-引用笔记.md", "noteId": "7537000366234555", "mode": "add", "inlineLinkDocId": "7537000244600630" },
+    { "file": "4E验收-回环.md", "noteId": "7537002006185654", "mode": "add", "inlineLinkDocId": "7537000244600630", "inKb": true }
+  ],
+  "readBack": {
+    "docId": "7537002006185654",
+    "getDocCode": 0,
+    "nodeTypes": ["h1", "p", "p"],
+    "contentSize": "345",
+    "inlineLink": { "docId": "7537000244600630", "title": "4E验收-目标笔记", "mediaType": 11, "displayStyle": "icon-text" }
+  },
+  "kbListAfter": { "count": 8, "has回环": true },
+  "pullBack": {
+    "docId": "7537000366234555",
+    "markdown": "# 4E验收-引用笔记\n\n引用目标：[[4E验收-目标笔记]]\n\n由插件内扫码会话（无 OpenAPI 凭据）推送。\n"
+  },
+  "screenshots": ["docs/evidence/4e-qr-modal.png", "docs/evidence/4e-settings-logged-in.png"]
+}
