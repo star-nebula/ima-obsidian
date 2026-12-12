@@ -208,7 +208,7 @@ test('pushNote 更新失败: set_doc 非 0 抛错, 不静默成功', async () =>
   );
 });
 
-test('pushNote 远端已删除(100006): 退回 add_doc 重建', async () => {
+test('pushNote 远端已删除(100006): 默认跳过, Force 才退回 add_doc 重建', async () => {
   const actions = [];
   const r = await pushNote({
     call: async (action) => {
@@ -221,7 +221,26 @@ test('pushNote 远端已删除(100006): 退回 add_doc 重建', async () => {
     resolve: () => ({ docId: 'a1', title: 'A' }),
     existing: { docId: '7001' }
   });
-  assert.deepStrictEqual(actions, ['get_doc', 'add_doc', 'get_doc']);
-  assert.strictEqual(r.mode, 'add');
-  assert.strictEqual(r.noteId, '9100');
+  /* 4M: 默认只读一次 get_doc 就 skipped, 不重建 */
+  assert.deepStrictEqual(actions, ['get_doc']);
+  assert.strictEqual(r.mode, 'skipped');
+  assert.strictEqual(r.reason, 'deleted_remote');
+
+  /* Force 才重建: get_doc(100006) -> add_doc -> get_doc 读回 */
+  const actions2 = [];
+  const r2 = await pushNote({
+    call: async (action) => {
+      actions2.push(action);
+      if (action === 'get_doc') return { code: 100006, msg: 'GetDoc doc is delete' };
+      return { code: 0, docid: '9100', doc_ver: { doc_ver: 'v2' } };
+    },
+    markdown: '看 [[A]]',
+    title: '重建',
+    resolve: () => ({ docId: 'a1', title: 'A' }),
+    existing: { docId: '7001' },
+    force: true
+  });
+  assert.deepStrictEqual(actions2, ['get_doc', 'add_doc', 'get_doc']);
+  assert.strictEqual(r2.mode, 'add');
+  assert.strictEqual(r2.noteId, '9100');
 });

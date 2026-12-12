@@ -95,7 +95,7 @@ test('4L-1 两次渲染节点 id 不同, semantic hash 相同', () => {
   assert.strictEqual(notePush.DOC_HASH_VERSION, 2);
 });
 
-test('4L-2 folder_id 为空 + 正文未变: 只 attach, 不 set_doc, 不新建', async () => {
+test('4L-2 成员判定已移出库 + 正文未变: 只重挂库, 不 set_doc, 不新建', async () => {
   const oldContent = fmt('旧正文');
   const cgi = makeCgi({
     'doc-1': { title: '甲', content: oldContent, folderId: '', folderName: '', version: 'v1' }
@@ -106,7 +106,7 @@ test('4L-2 folder_id 为空 + 正文未变: 只 attach, 不 set_doc, 不新建',
   let attached = 0;
   const r = await notePush.pushNote({
     call: cgi.call, markdown: '旧正文', title: '甲', existing: { docId: 'doc-1' },
-    bodyUnchanged: true, guard,
+    bodyUnchanged: true, guard, isInKb: async () => false,
     attach: async (id) => { attached++; assert.strictEqual(id, 'doc-1'); return { ok: true, code: 0 }; }
   });
   assert.strictEqual(r.mode, 'reattached');
@@ -116,7 +116,7 @@ test('4L-2 folder_id 为空 + 正文未变: 只 attach, 不 set_doc, 不新建',
   assert.ok(!cgi.calls.some((c) => c.action === 'add_doc'));
 });
 
-test('4L-3 folder_id 为空 + 正文变了: attach + set_doc, 不冲突', async () => {
+test('4L-3 成员判定已移出库 + 正文变了: 重挂库 + set_doc, 不冲突', async () => {
   const oldContent = fmt('旧正文');
   const cgi = makeCgi({
     'doc-1': { title: '甲', content: oldContent, folderId: '', folderName: '', version: 'v1' }
@@ -125,7 +125,7 @@ test('4L-3 folder_id 为空 + 正文变了: attach + set_doc, 不冲突', async 
   let attached = 0;
   const r = await notePush.pushNote({
     call: cgi.call, markdown: '新正文', title: '甲', existing: { docId: 'doc-1' },
-    bodyUnchanged: false, guard,
+    bodyUnchanged: false, guard, isInKb: async () => false,
     attach: async () => { attached++; return { ok: true, code: 0 }; }
   });
   assert.strictEqual(r.mode, 'rewritten');
@@ -217,25 +217,43 @@ test('4L-8 完全无记录 + 正文变了: 仍按 4B 冲突', async () => {
   assert.strictEqual(r.reasonText, '本地无推送记录');
 });
 
-test('4L-9 远端 100006: 重建, 不冲突', async () => {
+test('4L-9 远端 100006: 默认跳过重建, Force 才重建', async () => {
+  /* 4M: 100006 默认 skipped, 文案「已跳过重建」; 只有 force 才走 add 重建 */
   const cgi = makeCgi({});
   const guard = makeGuard({ 'doc-1': { hash: 'x', v: 2 } });
   const r = await notePush.pushNote({
     call: cgi.call, markdown: '正文', title: '甲', existing: { docId: 'doc-1' },
     bodyUnchanged: false, guard
   });
-  assert.strictEqual(r.mode, 'add');
+  assert.strictEqual(r.mode, 'skipped');
   assert.strictEqual(r.reason, 'deleted_remote');
-  assert.strictEqual(r.reasonText, '远端已删除，已重建');
+  assert.strictEqual(r.reasonText, '远端已删除，已跳过重建');
+  assert.ok(!cgi.calls.some((c) => c.action === 'add_doc'), '默认不得重建');
+
+  const cgi2 = makeCgi({});
+  const guard2 = makeGuard({ 'doc-1': { hash: 'x', v: 2 } });
+  const r2 = await notePush.pushNote({
+    call: cgi2.call, markdown: '正文', title: '甲', existing: { docId: 'doc-1' },
+    bodyUnchanged: false, guard: guard2, force: true
+  });
+  assert.strictEqual(r2.mode, 'add');
+  assert.strictEqual(r2.reason, 'deleted_remote');
+  assert.strictEqual(r2.reasonText, '远端已删除，已重建');
+  assert.ok(cgi2.calls.some((c) => c.action === 'add_doc'), 'Force 必须重建');
 });
 
-test('4L-10 六种 reason 中文映射', () => {
+test('4L-10 reason 中文映射: 四态文案互不混用', () => {
   assert.strictEqual(notePush.conflictReasonText('remote_changed'), '远端被改');
   assert.strictEqual(notePush.conflictReasonText('no_record'), '本地无推送记录');
   assert.strictEqual(notePush.conflictReasonText('fetch_failed'), '拉取原文失败');
   assert.strictEqual(notePush.conflictReasonText('kb_removed'), '远端已从知识库移除，已重新入库');
+  assert.strictEqual(notePush.conflictReasonText('already_in_kb'), '已在库，已更新正文');
   assert.strictEqual(notePush.conflictReasonText('empty_remote'), '远端正文为空，已重写');
-  assert.strictEqual(notePush.conflictReasonText('deleted_remote'), '远端已删除，已重建');
+  assert.strictEqual(notePush.conflictReasonText('deleted_remote'), '远端已删除，已跳过重建');
+  /* 4M 判据4: 四种状态必须是四条不同中文文案, 不得都叫「冲突」 */
+  const four = ['kb_removed', 'already_in_kb', 'deleted_remote', 'remote_changed']
+    .map((r) => notePush.conflictReasonText(r));
+  assert.strictEqual(new Set(four).size, 4, '四态文案必须互不相同');
 });
 
 test('4L-11 lastConflicts 追加并封顶 50 条', () => {

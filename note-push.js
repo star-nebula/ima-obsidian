@@ -580,8 +580,9 @@ const CONFLICT_REASON_TEXT = {
   no_record: '本地无推送记录',
   fetch_failed: '拉取原文失败',
   kb_removed: '远端已从知识库移除，已重新入库',
+  already_in_kb: '已在库，已更新正文',
   empty_remote: '远端正文为空，已重写',
-  deleted_remote: '远端已删除，已重建'
+  deleted_remote: '远端已删除，已跳过重建'
 };
 
 function conflictReasonText(reason) {
@@ -740,17 +741,40 @@ async function pushNote(opts) {
       }
     }
 
-    /* 4L: 笔记还在, 但已经被移出知识库(folder_id 为空)或正文为空。
-       这是"移出库没真删"的签名, 不能当冲突另存副本: 复用原 docId 重新入库,
-       正文变了(或远端为空)才 set_doc, 其它情况只挂库。 */
-    if (remote && remote.folderId !== null && (remote.folderId === '' || remote.contentEmpty)) {
-      const reason = remote.contentEmpty ? 'empty_remote' : 'kb_removed';
+    /* 4L/4M: 笔记还在, 但要区分「被移出知识库」与「只是正文为空」。
+       「在不在库」不再看 folder_id / knowledge_exist_info —— 实测前者对任何笔记恒为空、
+       后者在内部接口响应里是 undefined(见 docs/evidence/4L-folder-id-reliability.md),
+       改由调用方注入的 isInKb(noteId) 按 get_knowledge_list 成员列表判定(按库按批次缓存)。
+       isInKb 明确返回 false 才视为已移出: 复用原 docId 重新挂库, 正文变了才 set_doc。
+       attach 回 500100(已添加过该数据)等价于「已在库」, 必须继续走 set_doc, 不能在这里
+       提前返回失败 —— 那正是「编辑已在库笔记写不进正文」的回归。 */
+    let inKb = null;
+    if (remote && typeof o.isInKb === 'function') {
+      try { inKb = await o.isInKb(remote.docId); } catch (e) { inKb = null; }
+    }
+    const kbRemoved = !!remote && inKb === false;
+    /* 4M: 「远端正文为空」只有在本地确实推过这一篇(有防冲突记录)时才当自愈重写。
+       没有记录时, 空正文的远端可能是用户自建的空笔记, 不能直接覆盖 —— 交给下面的
+       no_record 冲突分支另存, 保持 4B「无记录不覆盖」的安全语义(否则空正文会抢先
+       命中本分支, 把「无记录→另存冲突副本」的核心语义吃掉)。 */
+    let priorRec = null;
+    let priorFetched = false;
+    if (guard && remote && remote.contentEmpty) {
+      try { priorRec = await guard.get(remote.docId); } catch (e) { priorRec = null; }
+      priorFetched = true;
+    }
+    const emptyRemote = !!remote && remote.contentEmpty && !!priorRec;
+    if (remote && (emptyRemote || kbRemoved)) {
+      const reason = emptyRemote ? 'empty_remote' : 'kb_removed';
       let attachRes = { ok: true, code: 0, msg: '' };
       if (typeof o.attach === 'function') {
         try { attachRes = (await o.attach(remote.docId)) || { ok: true, code: 0, msg: '' }; }
         catch (e) { attachRes = { ok: false, code: 'EXCEPTION', msg: String((e && e.message) || e) }; }
       }
-      if (attachRes && attachRes.ok === false) {
+      /* add_knowledge 的 500100 = 「已添加过该数据」, 是幂等成功, 不是失败 */
+      const alreadyInKb = !!(attachRes && (attachRes.code === 500100 || attachRes.alreadyInKb === true));
+      const attachOk = !!(attachRes && (attachRes.ok !== false || alreadyInKb));
+      if (!attachOk) {
         return {
           mode: 'attach_failed',
           reason: reason,
@@ -764,8 +788,11 @@ async function pushNote(opts) {
           recordError: ''
         };
       }
-      let rec = null;
-      if (guard) { try { rec = await guard.get(remote.docId); } catch (e) { rec = null; } }
+      /* 移出库却又收到「已在库」: 说明成员列表没覆盖到(例如笔记在子文件夹),
+         真实结果是「已更新正文」, 不能报成重新入库或失败。 */
+      const effectiveReason = (reason === 'kb_removed' && alreadyInKb) ? 'already_in_kb' : reason;
+      let rec = priorRec;
+      if (!priorFetched && guard) { try { rec = await guard.get(remote.docId); } catch (e) { rec = null; } }
       const remoteHash = canonicalDocHash(remote.content);
       const needSet = remote.contentEmpty || !o.bodyUnchanged;
       let outRec = rec;
@@ -792,8 +819,8 @@ async function pushNote(opts) {
           await guard.recordConflict({
             docId: remote.docId,
             conflictDocId: '',
-            reason: reason,
-            reasonText: conflictReasonText(reason),
+            reason: effectiveReason,
+            reasonText: conflictReasonText(effectiveReason),
             at: new Date().toISOString(),
             path: String(o.path || ''),
             title: base.title
@@ -802,8 +829,8 @@ async function pushNote(opts) {
       }
       return {
         mode: needSet ? 'rewritten' : 'reattached',
-        reason: reason,
-        reasonText: conflictReasonText(reason),
+        reason: effectiveReason,
+        reasonText: conflictReasonText(effectiveReason),
         noteId: remote.docId,
         attached: true,
         content: content,
@@ -811,6 +838,23 @@ async function pushNote(opts) {
         unresolved: unresolved,
         record: outRec,
         recordError: recordError
+      };
+    }
+
+    /* 4M: 远端 100006(彻底删除) 不再静默重建 —— 默认本轮 skipped 并留一行提示,
+        由调用方弹 Notice / 记 errors; 用户点 Force re-push 或 pushAll(force) 时才重建。 */
+    if (remoteDeleted && !o.force) {
+      return {
+        mode: 'skipped',
+        reason: 'deleted_remote',
+        reasonText: conflictReasonText('deleted_remote'),
+        remoteDeleted: true,
+        noteId: existingId,
+        content: content,
+        citedDocIds: citedDocIds,
+        unresolved: unresolved,
+        record: null,
+        recordError: ''
       };
     }
 
@@ -943,13 +987,15 @@ async function pushNote(opts) {
   }));
   const rec = await readBackRecord(o.call, made.noteId, content);
   const addReason = remoteDeleted ? 'deleted_remote' : '';
+  /* Force 重建时才走到这里, 文案必须与「已跳过重建」区分 */
+  const addReasonText = addReason ? '远端已删除，已重建' : '';
   if (addReason && guard && typeof guard.recordConflict === 'function') {
     try {
       await guard.recordConflict({
         docId: String(o.existing && o.existing.docId ? o.existing.docId : ''),
         conflictDocId: made.noteId,
         reason: addReason,
-        reasonText: conflictReasonText(addReason),
+        reasonText: addReasonText,
         at: new Date().toISOString(),
         path: String(o.path || ''),
         title: base.title
@@ -959,7 +1005,7 @@ async function pushNote(opts) {
   return {
     mode: 'add',
     reason: addReason,
-    reasonText: addReason ? conflictReasonText(addReason) : '',
+    reasonText: addReasonText,
     noteId: made.noteId,
     backendVersion: made.backendVersion,
     content: content,

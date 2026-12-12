@@ -1799,11 +1799,13 @@ class ImaPushPlugin extends Plugin {
      opts.compare : 执行服务端存在性校验(远端已删→自动重传); 逐行调用保持原行为不比对 */
   async runPush(rules, batch, deferFinish, opts) {
     const o = Object.assign({ force: false, full: false, compare: false }, opts || {});
-    const stats = { total: 0, created: 0, renamed: 0, skipped: 0, failed: 0, conflict: 0, unresolved: [], conflicts: [], repairs: [] };
+    const stats = { total: 0, created: 0, updated: 0, renamed: 0, skipped: 0, failed: 0, conflict: 0, unresolved: [], conflicts: [], repairs: [] };
     const errors = [];
     /* 4I: 每轮重新取当前通道的知识库列表, 不沿用上一轮/设置页的缓存 */
     this._kbRoutingReady = false;
     this._kbRouteState = null;
+    this._kbMemberCache = null;
+    this._kbAttachedThisBatch = null;
     this._kbRuleResolution = null;
     this._pushTargets = null;
     try {
@@ -1903,6 +1905,7 @@ class ImaPushPlugin extends Plugin {
           at: Date.now(),
           total: stats.total,
           created: stats.created,
+          updated: stats.updated,
           renamed: stats.renamed,
           skipped: stats.skipped,
           conflict: stats.conflict,
@@ -1918,11 +1921,11 @@ class ImaPushPlugin extends Plugin {
       await this.recordRun('push', stats, allErrors, batch);
 
       const msg = o.full
-        ? '完成：新增 ' + stats.created + ' / 换名 ' + stats.renamed + ' / 跳过 ' + stats.skipped + ' / 失败 ' + stats.failed +
+        ? '完成：新增 ' + stats.created + ' / 更新 ' + stats.updated + ' / 换名 ' + stats.renamed + ' / 跳过 ' + stats.skipped + ' / 失败 ' + stats.failed +
           (stats.conflict ? '（其中冲突另存 ' + stats.conflict + ' 篇，原笔记未动）' : '') +
           (stats.repairs.length ? ' / 自愈 ' + stats.repairs.length + ' 篇' : '') +
           (stats.unresolved.length ? ' / 双链未解析 ' + stats.unresolved.length + ' 篇' : '')
-        : '同步完成（上传）：新增 ' + stats.created + ' / 跳过 ' + stats.skipped + ' / 失败 ' + stats.failed +
+        : '同步完成（上传）：新增 ' + stats.created + ' / 更新 ' + stats.updated + ' / 跳过 ' + stats.skipped + ' / 失败 ' + stats.failed +
           (stats.conflict ? ' / 冲突另存 ' + stats.conflict : '') +
           (stats.repairs.length ? ' / 自愈 ' + stats.repairs.length : '') +
           (stats.unresolved.length ? ' / 双链未解析 ' + stats.unresolved.length + ' 篇' : '');
@@ -1944,6 +1947,8 @@ class ImaPushPlugin extends Plugin {
       this._pushFiles = null; /* 推送侧双链目标文件列表同理: 文件增删/改名后下轮重扫 */
       this._kbRoutingReady = false;
       this._kbRouteState = null;
+      this._kbMemberCache = null;
+      this._kbAttachedThisBatch = null;
       this._kbRuleResolution = null;
     }
   }
@@ -1967,8 +1972,15 @@ class ImaPushPlugin extends Plugin {
             targets: r.unresolved.slice()
           });
         }
-        /* 4L: 移出知识库/远端空正文/远端已删这类"自愈"动作也要逐篇留痕 */
-        if (r.reason && ['kb_removed', 'empty_remote', 'deleted_remote'].indexOf(r.reason) >= 0) {
+        /* 4M: 远端已彻底删除但没点 Force —— 本轮跳过重建, Notice + errors 各留一行 */
+        const deletedSkip = (r.result === 'skipped' && r.reason === 'deleted_remote');
+        if (deletedSkip) {
+          const line = '《' + file.name + '》在 ima 侧已彻底删除，已跳过重建；要重建请点 Force re-push';
+          errors.push(line);
+          new Notice('知识库同步：' + line, 10000);
+        }
+        /* 4L: 移出知识库/远端空正文这类"自愈"动作也要逐篇留痕 */
+        if (!deletedSkip && r.reason && ['kb_removed', 'empty_remote'].indexOf(r.reason) >= 0) {
           stats.repairs.push({
             path: r.path || file.path,
             name: r.name || file.name,
@@ -1979,8 +1991,10 @@ class ImaPushPlugin extends Plugin {
             originalNoteId: r.originalNoteId || ''
           });
         }
-        if (r.result === 'skipped') stats.skipped++;
+        if (deletedSkip) stats.skipped++;
+        else if (r.result === 'skipped') stats.skipped++;
         else if (r.result === 'created') stats.created++;
+        else if (r.result === 'updated') stats.updated++;
         else if (r.result === 'conflict') {
           stats.conflict++;
           stats.created++;
@@ -2417,6 +2431,8 @@ class ImaPushPlugin extends Plugin {
     } finally {
       this._kbRoutingReady = false;
       this._kbRouteState = null;
+      this._kbMemberCache = null;
+      this._kbAttachedThisBatch = null;
       this._kbRuleResolution = null;
     }
   }
@@ -2443,7 +2459,7 @@ class ImaPushPlugin extends Plugin {
       batch: batch || this.newBatchId(),
       dir,
       total: stats.total || 0,
-      success: (stats.created || 0) + (stats.renamed || 0),
+      success: (stats.created || 0) + (stats.updated || 0) + (stats.renamed || 0),
       skipped: stats.skipped !== undefined ? (stats.skipped || 0) : ((stats.same || 0) + (stats.conflict || 0)),
       conflict: stats.conflict || 0,
       failed: stats.failed || 0,
@@ -2613,6 +2629,50 @@ class ImaPushPlugin extends Plugin {
     return (hit && hit.name) || String(kbId);
   }
 
+  /* 4M: 某篇笔记是否在指定知识库里 —— 唯一可信判据是 get_knowledge_list 的成员列表:
+     条目 media_id 形如 note_cls1_<salt>_<noteId><kbId>, 尾部拼 noteId。
+     folder_id 对任何笔记恒为空、knowledge_exist_info 在内部接口里是 undefined,
+     两者都不能当「在不在库」的判据(见 docs/evidence/4L-folder-id-reliability.md)。
+     按库按批次缓存全量分页(每页 <=50): 同一个库在一轮同步里只拉一次, 不逐篇请求。
+     列表默认只覆盖顶层, 笔记在子文件夹时可能漏判成 false —— 这只会让它多走一次
+     add_knowledge, 由 500100 幂等兜住, 不会误判冲突。 */
+  async kbMemberSet(kbId) {
+    const key = String(kbId);
+    if (!this._kbMemberCache) this._kbMemberCache = new Map();
+    if (this._kbMemberCache.has(key)) return this._kbMemberCache.get(key);
+    const set = new Set();
+    let cursor = '';
+    for (let i = 0; i < 40; i++) {
+      const j = await this.imaCgiPath('/cgi-bin/knowledge_tab_reader/get_knowledge_list', {
+        knowledge_base_id: key, limit: 50, cursor: cursor
+      });
+      if (!j || j.code !== 0) {
+        const e = new Error('拉取知识库成员失败：' + ((j && j.msg) || ('code ' + (j && j.code))));
+        e.code = 'KB_LIST_FAILED';
+        throw e;
+      }
+      const infos = j.knowledge_list || [];
+      for (const x of infos) {
+        if (x && x.media_id) set.add(String(x.media_id));
+      }
+      if (j.is_end || !j.next_cursor || infos.length === 0) break;
+      cursor = j.next_cursor;
+    }
+    this._kbMemberCache.set(key, set);
+    return set;
+  }
+
+  async isNoteInKb(noteId, kbId) {
+    const id = String(noteId);
+    /* 本批次刚挂进去的笔记直接命中, 不用挂库前的旧缓存再判一次 */
+    if (this._kbAttachedThisBatch && this._kbAttachedThisBatch.has(String(kbId) + ':' + id)) return true;
+    const set = await this.kbMemberSet(kbId);
+    for (const mediaId of set) {
+      if (mediaId === id || mediaId.endsWith('_' + id) || mediaId.endsWith(id + String(kbId))) return true;
+    }
+    return false;
+  }
+
   async attachNoteToKb(noteId, kbId) {
     if (!noteId || !kbId) return { ok: false, code: 'BAD_ARGS', msg: '缺少笔记 id 或知识库 id' };
     if (this.authRoute() !== 'session')
@@ -2633,9 +2693,18 @@ class ImaPushPlugin extends Plugin {
         note_info: { note_id: String(noteId) }
       });
       if (!j || j.code !== 0) {
+        /* 500100 = 「已添加过该数据」: 笔记本来就在库里, 属幂等成功。
+           必须当成 ok 继续走 set_doc 更新正文, 不能报 attach_failed。 */
+        if (j && j.code === 500100) {
+          if (!this._kbAttachedThisBatch) this._kbAttachedThisBatch = new Set();
+          this._kbAttachedThisBatch.add(String(kbId) + ':' + String(noteId));
+          return { ok: true, code: 500100, alreadyInKb: true, msg: '已在库' };
+        }
         console.warn('[ima-push] 笔记 ' + noteId + ' 加入知识库 ' + kbId + ' 失败:', j && j.code, j && j.msg);
         return { ok: false, code: (j && j.code != null) ? j.code : 'NO_CODE', msg: (j && j.msg) || 'add_knowledge 未返回成功' };
       }
+      if (!this._kbAttachedThisBatch) this._kbAttachedThisBatch = new Set();
+      this._kbAttachedThisBatch.add(String(kbId) + ':' + String(noteId));
       return { ok: true, code: 0, msg: '' };
     } catch (e) {
       console.warn('[ima-push] 笔记 ' + noteId + ' 加入知识库 ' + kbId + ' 出错:', e && e.message);
@@ -2781,7 +2850,7 @@ class ImaPushPlugin extends Plugin {
     return map;
   }
 
-  async pushNoteViaSession(file, rawMd, body, hash, kbId, st, saveNow) {
+  async pushNoteViaSession(file, rawMd, body, hash, kbId, st, saveNow, force) {
     const title = file.basename;
     const existingId = (st && st.noteId)
       || noteIndexLib.frontmatterField(rawMd, noteIndexLib.FM_KEY)
@@ -2800,6 +2869,9 @@ class ImaPushPlugin extends Plugin {
         bodyUnchanged: !!(st && st.pushHash === hash),
         unresolvedDebt: !!(st && Array.isArray(st.unresolved) && st.unresolved.length),
         attach: (noteId) => this.attachNoteToKb(noteId, kbId),
+        // 4M 成员判定按库按批次缓存，Force 时允许 100006 重建
+        isInKb: (noteId) => this.isNoteInKb(noteId, kbId),
+        force: !!force,
         guard: this.pushGuard()
       });
     } catch (e) {
@@ -2814,7 +2886,7 @@ class ImaPushPlugin extends Plugin {
         ' 一字未动, 本地内容另存为《' + r.title + '》(' + r.noteId + '); 原因 ' +
         (r.reasonText || r.reason) +
         (r.error ? ' — ' + r.error : ''));
-    if (r.mode === 'skipped')
+    if (r.mode === 'skipped' && r.reason !== 'deleted_remote')
       console.warn('[ima-push] 4L: 本地正文未变、远端已改, 已跳过覆盖: ' + file.path +
         '（' + (r.reasonText || r.reason || '') + '）');
     if (r.recordError)
@@ -2902,12 +2974,17 @@ class ImaPushPlugin extends Plugin {
     };
     /* 4J: 未解析双链是"欠账", 下次同步据此强制重推补引用; 解析干净时清掉 */
     if (r.unresolved.length) nextState.unresolved = r.unresolved.slice();
+    // 4M 远端 100006 默认跳过重建时，在记录上标 remoteDeleted 供追溯，重建成功后自然消失
+    if (r.remoteDeleted) nextState.remoteDeleted = true;
     this.settings.fileStates[file.path] = nextState;
     if (this._noteIndex) this._noteIndex.set(r.noteId, { title: title, path: file.path });
     if (saveNow) await this.saveSettings();
-    const result = r.mode === 'conflict'
-      ? 'conflict'
-      : ((r.mode === 'adopted' || r.mode === 'skipped' || r.mode === 'reattached') ? 'skipped' : 'created');
+    let result;
+    if (r.mode === 'conflict') result = 'conflict';
+    /* 4M: 500100「已在库」+ 正文确实变了 = 更新, 不能计成新增(created) */
+    else if (r.reason === 'already_in_kb') result = (r.mode === 'rewritten') ? 'updated' : 'skipped';
+    else if (r.mode === 'adopted' || r.mode === 'skipped' || r.mode === 'reattached') result = 'skipped';
+    else result = 'created';
     return {
       result: result,
       name: file.basename || file.name,
@@ -2917,6 +2994,7 @@ class ImaPushPlugin extends Plugin {
       conflictTitle: r.title || '',
       reason: r.reason || '',
       reasonText: r.reasonText || '',
+      remoteDeleted: !!r.remoteDeleted,
       unresolved: r.unresolved
     };
   }
@@ -2993,33 +3071,50 @@ class ImaPushPlugin extends Plugin {
        4B 冲突判断只对「正文真的改过」有意义; 这里不读 set_doc、不建冲突副本。 */
     if (info.media_type === MEDIA_TYPE_MD && st && st.noteId && st.pushHash === h &&
         !hasUnresolved && (String(st.kbId || '') !== String(kbId) || st.kbAttached === false)) {
-      /* 4L: 先看一眼远端。已删除/被移出知识库/正文为空都不算"元数据变化",
-         交给 pushNote 走重建/重新入库/重写分支, 不能被这里的 attach-only 拦掉。 */
+      /* 4L/4M: 先看一眼远端。已删除/正文为空都不算"元数据变化",
+         交给 pushNote 走重建/重写分支, 不能被这里的 attach-only 拦掉。 */
       let remoteNow = null;
       try { remoteNow = await notePush.fetchDoc((a, p) => this.imaCgi(a, p), String(st.noteId)); }
       catch (e) { remoteNow = null; }
-      if (remoteNow && !remoteNow.isDeleted && remoteNow.folderId && !remoteNow.contentEmpty) {
-        const attach = await this.attachNoteToKb(String(st.noteId), kbId);
-        if (!attach.ok) {
-          const error = '笔记已存在但未挂入库（知识库「' + this.kbDisplayName(kbId) + '」：' +
-            (attach.msg || ('code ' + attach.code)) + '）';
+      if (remoteNow && !remoteNow.isDeleted && !remoteNow.contentEmpty) {
+        // 4M 在不在库只看 get_knowledge_list 成员，folder_id 恒空，不能当判据
+        let inKbNow = null;
+        try { inKbNow = await this.isNoteInKb(String(st.noteId), kbId); } catch (e) { inKbNow = null; }
+        if (inKbNow === true) {
           st.kbId = kbId;
-          st.kbAttached = false;
-          st.kbAttachError = error;
+          st.kbAttached = true;
+          delete st.kbAttachError;
           st.syncedAt = Date.now();
+          if (this._noteIndex) this._noteIndex.set(String(st.noteId), { title: file.basename, path: file.path });
           if (saveNow) await this.saveSettings();
-          console.warn('[ima-push] ' + file.path + ': ' + error);
-          new Notice('知识库同步：' + error, 10000);
-          return { result: 'failed', name: file.name, error: error, notified: true, unresolved: [] };
+          return { result: 'skipped', name: file.name, attached: true, unresolved: [] };
         }
-        st.kbId = kbId;
-        st.kbAttached = true;
-        delete st.kbAttachError;
-        st.syncedAt = Date.now();
-        if (this._noteIndex) this._noteIndex.set(String(st.noteId), { title: file.basename, path: file.path });
-        if (saveNow) await this.saveSettings();
-        console.log('[ima-push] 4L: 正文未变, 只重挂库: ' + file.path + ' -> ' + kbId);
-        return { result: 'skipped', name: file.name, attached: true, unresolved: [] };
+        if (inKbNow === false) {
+          const attach = await this.attachNoteToKb(String(st.noteId), kbId);
+          if (!attach.ok) {
+            const error = '笔记已存在但未挂入库（知识库「' + this.kbDisplayName(kbId) + '」：' +
+              (attach.msg || ('code ' + attach.code)) + '）';
+            st.kbId = kbId;
+            st.kbAttached = false;
+            st.kbAttachError = error;
+            st.syncedAt = Date.now();
+            if (saveNow) await this.saveSettings();
+            console.warn('[ima-push] ' + file.path + ': ' + error);
+            new Notice('知识库同步：' + error, 10000);
+            return { result: 'failed', name: file.name, error: error, notified: true, unresolved: [] };
+          }
+          st.kbId = kbId;
+          st.kbAttached = true;
+          delete st.kbAttachError;
+          st.syncedAt = Date.now();
+          if (this._noteIndex) this._noteIndex.set(String(st.noteId), { title: file.basename, path: file.path });
+          if (saveNow) await this.saveSettings();
+          return {
+            result: 'skipped', name: file.name, attached: true,
+            reason: 'kb_removed', reasonText: notePush.conflictReasonText('kb_removed'),
+            unresolved: []
+          };
+        }
       }
     }
 
@@ -3030,7 +3125,7 @@ class ImaPushPlugin extends Plugin {
       const body = stripFrontmatter(rawMd);
       const write = authGate.mdWriteRoute(route);
       if (write === 'session')
-        return await this.pushNoteViaSession(file, rawMd, body, h, kbId, st, saveNow);
+        return await this.pushNoteViaSession(file, rawMd, body, h, kbId, st, saveNow, force);
       if (write === 'none') {
         const g = this.authGate('pushAll');
         const e = new Error(g.message);
@@ -3098,6 +3193,8 @@ class ImaPushPlugin extends Plugin {
     if (this.running) { this.busyNotice(); return; }
     this._kbRoutingReady = false;
     this._kbRouteState = null;
+    this._kbMemberCache = null;
+    this._kbAttachedThisBatch = null;
     this._kbRuleResolution = null;
     this._pushTargets = null;
     this._sessionDefaultPushKb = null;
@@ -3120,7 +3217,18 @@ class ImaPushPlugin extends Plugin {
       this.panel.update(1, 1, file.name);
       if (r.unresolved && r.unresolved.length)
         new Notice(this.unresolvedNoticeText([{ name: r.name || file.basename, targets: r.unresolved }]), 10000);
-      if (r.result === 'skipped')
+      if (r.result === 'skipped' && r.reason === 'deleted_remote') {
+        const line = '《' + file.name + '》在 ima 侧已彻底删除，已跳过重建；要重建请点 Force re-push';
+        new Notice('知识库同步：' + line, 10000);
+        this.panel.finish(line, false);
+      }
+      else if (r.result === 'updated') {
+        /* 4M: 500100「已在库」也要把正文更新算成功, 不再报「已存在但未挂入库」 */
+        const line = r.reasonText || '已在库，已更新正文';
+        new Notice('知识库同步：' + line, 6000);
+        this.panel.finish(line, false);
+      }
+      else if (r.result === 'skipped')
         this.panel.finish(inScope ? '内容没变，已跳过' : '当前笔记没有变化，已跳过', false);
       else if (r.result === 'failed') {
         const msg = r.error || '上传失败';
@@ -3134,7 +3242,7 @@ class ImaPushPlugin extends Plugin {
         new Notice('知识库同步：' + line + '，原笔记未动，本地内容已另存为【冲突笔记】', 10000);
         this.panel.finish('检测到冲突：' + line, true);
       }
-      else if (r.reason && ['kb_removed', 'empty_remote', 'deleted_remote'].indexOf(r.reason) >= 0) {
+      else if (r.reason && ['kb_removed', 'empty_remote'].indexOf(r.reason) >= 0) {
         const line = (r.name || file.name) + ' — 冲突原因（' + (r.reasonText || notePush.conflictReasonText(r.reason)) + '）';
         new Notice('知识库同步：' + line, 10000);
         this.panel.finish(line, false);
@@ -3148,6 +3256,8 @@ class ImaPushPlugin extends Plugin {
       this._sessionDefaultPushKb = null;
       this._kbRoutingReady = false;
       this._kbRouteState = null;
+      this._kbMemberCache = null;
+      this._kbAttachedThisBatch = null;
       this._kbRuleResolution = null;
       this._pushFiles = null;
       this.endRun();
@@ -4951,8 +5061,9 @@ const CONFLICT_REASON_TEXT = {
   no_record: '本地无推送记录',
   fetch_failed: '拉取原文失败',
   kb_removed: '远端已从知识库移除，已重新入库',
+  already_in_kb: '已在库，已更新正文',
   empty_remote: '远端正文为空，已重写',
-  deleted_remote: '远端已删除，已重建'
+  deleted_remote: '远端已删除，已跳过重建'
 };
 
 function conflictReasonText(reason) {
@@ -5111,17 +5222,40 @@ async function pushNote(opts) {
       }
     }
 
-    /* 4L: 笔记还在, 但已经被移出知识库(folder_id 为空)或正文为空。
-       这是"移出库没真删"的签名, 不能当冲突另存副本: 复用原 docId 重新入库,
-       正文变了(或远端为空)才 set_doc, 其它情况只挂库。 */
-    if (remote && remote.folderId !== null && (remote.folderId === '' || remote.contentEmpty)) {
-      const reason = remote.contentEmpty ? 'empty_remote' : 'kb_removed';
+    /* 4L/4M: 笔记还在, 但要区分「被移出知识库」与「只是正文为空」。
+       「在不在库」不再看 folder_id / knowledge_exist_info —— 实测前者对任何笔记恒为空、
+       后者在内部接口响应里是 undefined(见 docs/evidence/4L-folder-id-reliability.md),
+       改由调用方注入的 isInKb(noteId) 按 get_knowledge_list 成员列表判定(按库按批次缓存)。
+       isInKb 明确返回 false 才视为已移出: 复用原 docId 重新挂库, 正文变了才 set_doc。
+       attach 回 500100(已添加过该数据)等价于「已在库」, 必须继续走 set_doc, 不能在这里
+       提前返回失败 —— 那正是「编辑已在库笔记写不进正文」的回归。 */
+    let inKb = null;
+    if (remote && typeof o.isInKb === 'function') {
+      try { inKb = await o.isInKb(remote.docId); } catch (e) { inKb = null; }
+    }
+    const kbRemoved = !!remote && inKb === false;
+    /* 4M: 「远端正文为空」只有在本地确实推过这一篇(有防冲突记录)时才当自愈重写。
+       没有记录时, 空正文的远端可能是用户自建的空笔记, 不能直接覆盖 —— 交给下面的
+       no_record 冲突分支另存, 保持 4B「无记录不覆盖」的安全语义(否则空正文会抢先
+       命中本分支, 把「无记录→另存冲突副本」的核心语义吃掉)。 */
+    let priorRec = null;
+    let priorFetched = false;
+    if (guard && remote && remote.contentEmpty) {
+      try { priorRec = await guard.get(remote.docId); } catch (e) { priorRec = null; }
+      priorFetched = true;
+    }
+    const emptyRemote = !!remote && remote.contentEmpty && !!priorRec;
+    if (remote && (emptyRemote || kbRemoved)) {
+      const reason = emptyRemote ? 'empty_remote' : 'kb_removed';
       let attachRes = { ok: true, code: 0, msg: '' };
       if (typeof o.attach === 'function') {
         try { attachRes = (await o.attach(remote.docId)) || { ok: true, code: 0, msg: '' }; }
         catch (e) { attachRes = { ok: false, code: 'EXCEPTION', msg: String((e && e.message) || e) }; }
       }
-      if (attachRes && attachRes.ok === false) {
+      /* add_knowledge 的 500100 = 「已添加过该数据」, 是幂等成功, 不是失败 */
+      const alreadyInKb = !!(attachRes && (attachRes.code === 500100 || attachRes.alreadyInKb === true));
+      const attachOk = !!(attachRes && (attachRes.ok !== false || alreadyInKb));
+      if (!attachOk) {
         return {
           mode: 'attach_failed',
           reason: reason,
@@ -5135,8 +5269,11 @@ async function pushNote(opts) {
           recordError: ''
         };
       }
-      let rec = null;
-      if (guard) { try { rec = await guard.get(remote.docId); } catch (e) { rec = null; } }
+      /* 移出库却又收到「已在库」: 说明成员列表没覆盖到(例如笔记在子文件夹),
+         真实结果是「已更新正文」, 不能报成重新入库或失败。 */
+      const effectiveReason = (reason === 'kb_removed' && alreadyInKb) ? 'already_in_kb' : reason;
+      let rec = priorRec;
+      if (!priorFetched && guard) { try { rec = await guard.get(remote.docId); } catch (e) { rec = null; } }
       const remoteHash = canonicalDocHash(remote.content);
       const needSet = remote.contentEmpty || !o.bodyUnchanged;
       let outRec = rec;
@@ -5163,8 +5300,8 @@ async function pushNote(opts) {
           await guard.recordConflict({
             docId: remote.docId,
             conflictDocId: '',
-            reason: reason,
-            reasonText: conflictReasonText(reason),
+            reason: effectiveReason,
+            reasonText: conflictReasonText(effectiveReason),
             at: new Date().toISOString(),
             path: String(o.path || ''),
             title: base.title
@@ -5173,8 +5310,8 @@ async function pushNote(opts) {
       }
       return {
         mode: needSet ? 'rewritten' : 'reattached',
-        reason: reason,
-        reasonText: conflictReasonText(reason),
+        reason: effectiveReason,
+        reasonText: conflictReasonText(effectiveReason),
         noteId: remote.docId,
         attached: true,
         content: content,
@@ -5182,6 +5319,23 @@ async function pushNote(opts) {
         unresolved: unresolved,
         record: outRec,
         recordError: recordError
+      };
+    }
+
+    /* 4M: 远端 100006(彻底删除) 不再静默重建 —— 默认本轮 skipped 并留一行提示,
+        由调用方弹 Notice / 记 errors; 用户点 Force re-push 或 pushAll(force) 时才重建。 */
+    if (remoteDeleted && !o.force) {
+      return {
+        mode: 'skipped',
+        reason: 'deleted_remote',
+        reasonText: conflictReasonText('deleted_remote'),
+        remoteDeleted: true,
+        noteId: existingId,
+        content: content,
+        citedDocIds: citedDocIds,
+        unresolved: unresolved,
+        record: null,
+        recordError: ''
       };
     }
 
@@ -5314,13 +5468,15 @@ async function pushNote(opts) {
   }));
   const rec = await readBackRecord(o.call, made.noteId, content);
   const addReason = remoteDeleted ? 'deleted_remote' : '';
+  /* Force 重建时才走到这里, 文案必须与「已跳过重建」区分 */
+  const addReasonText = addReason ? '远端已删除，已重建' : '';
   if (addReason && guard && typeof guard.recordConflict === 'function') {
     try {
       await guard.recordConflict({
         docId: String(o.existing && o.existing.docId ? o.existing.docId : ''),
         conflictDocId: made.noteId,
         reason: addReason,
-        reasonText: conflictReasonText(addReason),
+        reasonText: addReasonText,
         at: new Date().toISOString(),
         path: String(o.path || ''),
         title: base.title
@@ -5330,7 +5486,7 @@ async function pushNote(opts) {
   return {
     mode: 'add',
     reason: addReason,
-    reasonText: addReason ? conflictReasonText(addReason) : '',
+    reasonText: addReasonText,
     noteId: made.noteId,
     backendVersion: made.backendVersion,
     content: content,

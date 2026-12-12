@@ -474,6 +474,9 @@ test('4L-P2 冲突时 lastPushResult.errors 逐篇带 path/name/reason/message',
     })
   });
   wireSession(p, mock);
+  /* 4M: 本篇前提是「笔记已在库」; 成员判定按 get_knowledge_list, 这里直接置为在库,
+     否则 mock 的空成员列表会被当成「已移出库」而走重挂分支, 掩盖真冲突。 */
+  p.isNoteInKb = async () => true;
   clearNotices();
 
   await p.runPush(p.settings.dirMappings, 'b4l-conflict', true, { full: true });
@@ -485,4 +488,105 @@ test('4L-P2 冲突时 lastPushResult.errors 逐篇带 path/name/reason/message',
   assert.ok(line, 'errors 必须有该篇的条目');
   assert.ok(line.includes('本地无推送记录') && line.includes('reason=no_record') && line.includes('name='));
   assert.ok(notices.some((n) => n.includes('B-冲突 — 冲突原因（本地无推送记录）')));
+});
+
+test('4M-1 成员判定: get_knowledge_list 按库分页(limit<=50) + 按批次缓存, media_id 尾部含 noteId+kbId', async () => {
+  const p = makePlugin();
+  const kbId = '7537096579374155';
+  const want = '7537000000000009';
+  const seen = [];
+  let calls = 0;
+  p.imaCgiPath = async (path, body) => {
+    calls++;
+    assert.ok(path.indexOf('/cgi-bin/knowledge_tab_reader/get_knowledge_list') >= 0, '必须走成员列表接口');
+    seen.push(body);
+    assert.ok(body.limit <= 50, '每页 limit 必须 <= 50');
+    if (body.cursor === '') {
+      return { code: 0, is_end: false, next_cursor: 'c2', knowledge_list: [{ media_id: 'note_cls1_salt_other' }] };
+    }
+    return { code: 0, is_end: true, knowledge_list: [{ media_id: 'note_cls1_salt_' + want + kbId }] };
+  };
+  p._kbMemberCache = null;
+  assert.strictEqual(await p.isNoteInKb(want, kbId), true, '第二页 media_id 尾部拼 noteId+kbId 应命中');
+  assert.strictEqual(calls, 2, '两页各拉一次');
+  assert.strictEqual(await p.isNoteInKb(want, kbId), true, '缓存后仍判在库');
+  assert.strictEqual(calls, 2, '同一个库同批次不得重复拉取');
+  assert.strictEqual(await p.isNoteInKb('999888', kbId), false, '非成员为 false');
+  assert.strictEqual(calls, 2, '命中缓存不新增请求');
+});
+
+test('4M-2 已在库 + 本地正文已变 + attach 500100: 继续 set_doc, result 非 failed, created=0', async () => {
+  const f = makeFile('samples/R-回归.md', '本地新正文');
+  const p = makePlugin({
+    settings: {
+      dirMappings: [pushRule('samples', '7537096579374155', 'test')],
+      fileStates: {
+        'samples/R-回归.md': {
+          pushHash: hashBody('旧正文'), kbId: '7537096579374155', kbAttached: true,
+          noteId: '7537000000000009', uploadedName: 'R-回归.md'
+        }
+      }
+    },
+    vault: makeVault([f])
+  });
+  p.listSessionKbs = async () => [{ id: '7537096579374155', name: 'test' }];
+  const mock = makeSessionMock({
+    getDoc: () => ({
+      code: 0,
+      doc_ver: { doc_ver: 'v1' },
+      doc_info: {
+        basic_info: { basic_info: { docid: '7537000000000009', title: 'R-回归', folder_id: '', modify_time: NOW } },
+        content_info: { content_info: { content: JSON.stringify(notePush.markdownToFmt2('旧正文')) } }
+      }
+    }),
+    addKnowledge: { code: 500100, msg: '已添加过该数据' }
+  });
+  wireSession(p, mock);
+  clearNotices();
+
+  await p.runPush(p.settings.dirMappings, 'b4m-regress', true, { full: true });
+
+  assert.strictEqual(mock.calls.filter((c) => c.action === 'set_doc').length, 1, 'attach 500100 后必须继续 set_doc');
+  assert.strictEqual(mock.calls.filter((c) => c.action === 'add_doc').length, 0, '已在库不得新建笔记');
+  assert.strictEqual(p.settings.lastPushResult.created, 0, '不计新增');
+  assert.strictEqual(p.settings.lastPushResult.failed, 0, '不得记失败');
+  assert.strictEqual(p.settings.lastPushResult.updated, 1, '应记更新 1 篇');
+});
+
+test('4M-3 已在库 + 正文已变 + attach 500100: 单篇推送 Notice 文案为「已在库，已更新正文」', async () => {
+  const f = makeFile('samples/S-单篇.md', '本地新正文');
+  const p = makePlugin({
+    settings: {
+      dirMappings: [pushRule('samples', '7537096579374155', 'test')],
+      fileStates: {
+        'samples/S-单篇.md': {
+          pushHash: hashBody('旧正文'), kbId: '7537096579374155', kbAttached: true,
+          noteId: '7537000000000008', uploadedName: 'S-单篇.md'
+        }
+      }
+    },
+    vault: makeVault([f]),
+    activeFile: f
+  });
+  p.listSessionKbs = async () => [{ id: '7537096579374155', name: 'test' }];
+  const mock = makeSessionMock({
+    getDoc: () => ({
+      code: 0,
+      doc_ver: { doc_ver: 'v1' },
+      doc_info: {
+        basic_info: { basic_info: { docid: '7537000000000008', title: 'S-单篇', folder_id: '', modify_time: NOW } },
+        content_info: { content_info: { content: JSON.stringify(notePush.markdownToFmt2('旧正文')) } }
+      }
+    }),
+    addKnowledge: { code: 500100, msg: '已添加过该数据' }
+  });
+  wireSession(p, mock);
+  p.running = false;
+  clearNotices();
+
+  await p.pushCurrent();
+
+  assert.strictEqual(mock.calls.filter((c) => c.action === 'set_doc').length, 1, 'attach 500100 后必须继续 set_doc');
+  assert.strictEqual(mock.calls.filter((c) => c.action === 'add_doc').length, 0, '不得新建');
+  assert.ok(notices.some((n) => n.includes('已在库，已更新正文')), '单篇推送应提示已在库已更新正文');
 });

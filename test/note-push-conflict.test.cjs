@@ -138,15 +138,26 @@ test('情形5 同一篇连续冲突两次: 第二篇冲突笔记不同名', asyn
   assert.notStrictEqual(a.noteId, b.noteId);
 });
 
-test('远端已删除(100006): 不判冲突, 直接重建', async () => {
+test('远端已删除(100006): 默认跳过重建, Force 才重建', async () => {
+  /* 4M: 远端 100006 不再静默重建 —— 默认本轮 skipped, 只有 force 才重建 */
   const cgi = fakeCgi();
   const guard = memGuard({ 'doc-gone': { hash: 'h', at: 'x' } });
   const r = await notePush.pushNote({
     call: cgi.call, markdown: '重建正文', title: '甲', existing: { docId: 'doc-gone' }, guard
   });
-  assert.strictEqual(r.mode, 'add');
-  assert.ok(!guard.docs.has('doc-gone'));
-  assert.ok(guard.docs.has(r.noteId));
+  assert.strictEqual(r.mode, 'skipped');
+  assert.strictEqual(r.reason, 'deleted_remote');
+  assert.ok(!cgi.calls.includes('add_doc'), '默认不得重建');
+  assert.strictEqual(cgi.docs.get('doc-gone'), undefined);
+
+  const cgi2 = fakeCgi();
+  const guard2 = memGuard({ 'doc-gone': { hash: 'h', at: 'x' } });
+  const r2 = await notePush.pushNote({
+    call: cgi2.call, markdown: '重建正文', title: '甲', existing: { docId: 'doc-gone' }, guard: guard2, force: true
+  });
+  assert.strictEqual(r2.mode, 'add');
+  assert.ok(!guard2.docs.has('doc-gone'));
+  assert.ok(guard2.docs.has(r2.noteId));
 });
 
 test('新笔记: 无记录也走 add_doc, 不受冲突逻辑影响', async () => {
