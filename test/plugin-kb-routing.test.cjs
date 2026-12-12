@@ -4,6 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert');
 const Module = require('node:module');
 const path = require('node:path');
+const crypto = require('node:crypto');
+const notePush = require('../note-push.js');
 
 const ROOT = path.resolve(__dirname, '..');
 const HOUR = 3600 * 1000;
@@ -152,7 +154,10 @@ function makeSessionMock(opts) {
       calls.push({ action: action, body: body });
       if (action === 'add_doc') return { code: 0, docid: 'note-1', doc_info: { basic_info: { basic_info: { docid: 'note-1' } } } };
       if (action === 'set_doc') return { code: 0 };
-      if (action === 'get_doc') return { code: 0, doc_info: { content_info: { content_info: { content: '[]' } } } };
+      if (action === 'get_doc') {
+        if (typeof o.getDoc === 'function') return o.getDoc(body);
+        return { code: 0, doc_info: { content_info: { content_info: { content: '[]' } } } };
+      }
       return { code: 0 };
     },
     path: async (p, body) => {
@@ -396,4 +401,88 @@ test('4I: 会话过期且两套凭据都在时，解析退回 OpenAPI 并只给 
   assert.strictEqual(res.route, 'openapi');
   assert.deepStrictEqual(res.list, [{ id: 'ima_kb_0qTezqy4', name: 'test' }]);
   assert.strictEqual(sessionCalls, 0);
+});
+
+function hashBody(text) {
+  return crypto.createHash('sha256').update(text).digest('hex');
+}
+
+test('4L-P1 folder_id 为空 + 正文未变: runPush 只重挂库, 不 set_doc/不新建/不冲突', async () => {
+  const f = makeFile('samples/A-移动.md', '正文');
+  const p = makePlugin({
+    settings: {
+      dirMappings: [pushRule('samples', '7537096579374155', 'test')],
+      fileStates: {
+        'samples/A-移动.md': {
+          pushHash: hashBody('正文'), kbId: 'ima_kb_oldKb', kbAttached: false,
+          noteId: '7537000000000001', uploadedName: 'A-移动.md'
+        }
+      }
+    },
+    vault: makeVault([f])
+  });
+  p.listSessionKbs = async () => [{ id: '7537096579374155', name: 'test' }];
+  const mock = makeSessionMock({
+    getDoc: () => ({
+      code: 0,
+      doc_ver: { doc_ver: 'v1' },
+      doc_info: {
+        basic_info: { basic_info: { docid: '7537000000000001', title: 'A-移动', folder_id: '', folder_name: '', modify_time: NOW } },
+        content_info: { content_info: { content: JSON.stringify(notePush.markdownToFmt2('正文')) } }
+      }
+    })
+  });
+  wireSession(p, mock);
+  clearNotices();
+
+  await p.runPush(p.settings.dirMappings, 'b4l-moved', true, { full: true });
+
+  const attachCalls = mock.calls.filter((c) => c.action === 'add_knowledge');
+  assert.strictEqual(attachCalls.length, 1, '必须重新挂库一次');
+  assert.strictEqual(mock.calls.filter((c) => c.action === 'set_doc').length, 0, '正文没变不得 set_doc');
+  assert.strictEqual(mock.calls.filter((c) => c.action === 'add_doc').length, 0, '绝不能新建副本');
+  assert.strictEqual(p.settings.lastPushResult.conflict, 0);
+  assert.strictEqual(p.settings.lastPushResult.created, 0);
+  assert.strictEqual(p.settings.fileStates[f.path].kbAttached, true);
+  assert.ok(notices.some((n) => n.includes('远端已从知识库移除，已重新入库')));
+  assert.ok(p.settings.lastPushResult.repairs.some((r) => r.reason === 'kb_removed'));
+});
+
+test('4L-P2 冲突时 lastPushResult.errors 逐篇带 path/name/reason/message', async () => {
+  const f = makeFile('samples/B-冲突.md', '本地新正文');
+  const p = makePlugin({
+    settings: {
+      dirMappings: [pushRule('samples', '7537096579374155', 'test')],
+      fileStates: {
+        'samples/B-冲突.md': {
+          pushHash: hashBody('旧正文'), kbId: '7537096579374155', kbAttached: true,
+          noteId: '7537000000000002', uploadedName: 'B-冲突.md'
+        }
+      }
+    },
+    vault: makeVault([f])
+  });
+  p.listSessionKbs = async () => [{ id: '7537096579374155', name: 'test' }];
+  const mock = makeSessionMock({
+    getDoc: () => ({
+      code: 0,
+      doc_ver: { doc_ver: 'v1' },
+      doc_info: {
+        basic_info: { basic_info: { docid: '7537000000000002', title: 'B-冲突', folder_id: '7537096579374155', folder_name: 'test', modify_time: NOW } },
+        content_info: { content_info: { content: JSON.stringify(notePush.markdownToFmt2('远端被改')) } }
+      }
+    })
+  });
+  wireSession(p, mock);
+  clearNotices();
+
+  await p.runPush(p.settings.dirMappings, 'b4l-conflict', true, { full: true });
+
+  assert.strictEqual(p.settings.lastPushResult.conflict, 1);
+  assert.strictEqual(p.settings.lastPushResult.conflicts.length, 1);
+  assert.strictEqual(p.settings.lastPushResult.conflicts[0].reason, 'no_record');
+  const line = p.settings.lastPushResult.errors.find((e) => e.includes('B-冲突.md'));
+  assert.ok(line, 'errors 必须有该篇的条目');
+  assert.ok(line.includes('本地无推送记录') && line.includes('reason=no_record') && line.includes('name='));
+  assert.ok(notices.some((n) => n.includes('B-冲突 — 冲突原因（本地无推送记录）')));
 });

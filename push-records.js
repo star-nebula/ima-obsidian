@@ -14,7 +14,7 @@ const STORE_DIR = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'ima-obsidi
 const STORE_FILE = path.join(STORE_DIR, 'push-records.json');
 
 function emptyStore() {
-  return { version: 1, docs: {}, conflicts: {} };
+  return { version: 1, docs: {}, conflicts: {}, lastConflicts: [] };
 }
 
 function normalizeStore(raw) {
@@ -22,9 +22,13 @@ function normalizeStore(raw) {
   return {
     version: 1,
     docs: d.docs && typeof d.docs === 'object' ? d.docs : {},
-    conflicts: d.conflicts && typeof d.conflicts === 'object' ? d.conflicts : {}
+    conflicts: d.conflicts && typeof d.conflicts === 'object' ? d.conflicts : {},
+    /* 最近冲突留痕: 只记编号/原因/路径/标题, 不记正文 */
+    lastConflicts: Array.isArray(d.lastConflicts) ? d.lastConflicts.slice(0, LAST_CONFLICTS_MAX) : []
   };
 }
+
+const LAST_CONFLICTS_MAX = 50;
 
 /* 读坏文件当作空库: 空库 = 无记录 = 下次推送走冲突分支, 只会多存不会覆盖 */
 function readStore(file) {
@@ -76,6 +80,8 @@ class PushRecords {
     if (!rec || !rec.hash) return null;
     return {
       hash: String(rec.hash),
+      /* 旧记录没有 v 字段, 按 v1(含节点 id 的旧算法)处理, 交给推送侧一次性收养 */
+      v: Number(rec.v) || 1,
       at: rec.at || '',
       modifyTime: Number(rec.modifyTime) || 0,
       path: String(rec.path || '')
@@ -86,6 +92,7 @@ class PushRecords {
     const r = rec || {};
     this.data.docs[String(docId)] = {
       hash: String(r.hash || ''),
+      v: Number(r.v) || 2,
       at: r.at || new Date().toISOString(),
       modifyTime: Number(r.modifyTime) || 0,
       /* 推送时的本地相对路径: 拉取侧 docId -> 本地文件名 的兜底映射 */
@@ -115,6 +122,23 @@ class PushRecords {
     return seq > 1 ? base + '-' + seq : base;
   }
 
+  recordConflict(entry) {
+    const e = entry || {};
+    this.data.lastConflicts.unshift({
+      docId: String(e.docId || ''),
+      conflictDocId: String(e.conflictDocId || ''),
+      reason: String(e.reason || ''),
+      reasonText: String(e.reasonText || ''),
+      at: e.at || new Date().toISOString(),
+      path: String(e.path || ''),
+      title: String(e.title || '')
+    });
+    if (this.data.lastConflicts.length > LAST_CONFLICTS_MAX)
+      this.data.lastConflicts.length = LAST_CONFLICTS_MAX;
+    this.save();
+    return this.data.lastConflicts[0];
+  }
+
   save() {
     try {
       writeStore(this.data, this.file);
@@ -128,6 +152,7 @@ class PushRecords {
 module.exports = {
   STORE_DIR: STORE_DIR,
   STORE_FILE: STORE_FILE,
+  LAST_CONFLICTS_MAX: LAST_CONFLICTS_MAX,
   PushRecords: PushRecords,
   conflictTitle: conflictTitle,
   stampOf: stampOf,

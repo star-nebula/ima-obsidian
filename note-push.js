@@ -538,7 +538,9 @@ function cgiError(action, res) {
 /* ---------- 冲突防护: 正文指纹 ----------
    同一篇笔记在 ima 侧被改过时, 再推送会整篇覆盖 —— 所以每次写完都读回一次,
    把读回的 fmt2 做规范化 JSON 后算 sha256 当"上次推送正文"的指纹。
-   键序不影响结果(递归排序), 数组顺序保持原样(节点顺序本身就是内容)。 */
+   键序不影响结果(递归排序), 数组顺序保持原样(节点顺序本身就是内容)。
+   节点 id 每次渲染都会重新生成(markdownToFmt2 也是随机 id), 它不承载正文语义;
+   若把它算进指纹, 同一篇笔记每次同步都会被误判成"远端已改"(4L)。 */
 function stableStringify(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';
@@ -546,12 +548,44 @@ function stableStringify(value) {
   return '{' + keys.map((k) => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';
 }
 
+/* 只剥离已知的易变字段: 目前实测每次渲染都变的只有节点 id。
+   其它字段(链接 docId、title、样式)都参与语义, 不能误伤。 */
+function stripVolatileFields(value) {
+  if (Array.isArray(value)) return value.map(stripVolatileFields);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) {
+      if (key === 'id') continue;
+      out[key] = stripVolatileFields(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+const DOC_HASH_VERSION = 2;
+
 function canonicalDocHash(content) {
   let obj = content;
   if (typeof content === 'string') {
     try { obj = JSON.parse(content); } catch (e) { obj = content; }
   }
-  return crypto.createHash('sha256').update(stableStringify(obj == null ? '' : obj)).digest('hex');
+  return crypto.createHash('sha256')
+    .update(stableStringify(stripVolatileFields(obj == null ? '' : obj)))
+    .digest('hex');
+}
+
+const CONFLICT_REASON_TEXT = {
+  remote_changed: '远端被改',
+  no_record: '本地无推送记录',
+  fetch_failed: '拉取原文失败',
+  kb_removed: '远端已从知识库移除，已重新入库',
+  empty_remote: '远端正文为空，已重写',
+  deleted_remote: '远端已删除，已重建'
+};
+
+function conflictReasonText(reason) {
+  return CONFLICT_REASON_TEXT[reason] || ('未知原因（' + String(reason || '?') + '）');
 }
 
 function docResult(action, res, fallbackId) {
@@ -571,6 +605,23 @@ async function fetchDoc(call, docId) {
   const wrap = res.doc_info && res.doc_info.basic_info;
   const info = (wrap && wrap.basic_info) || {};
   const contentWrap = res.doc_info && res.doc_info.content_info && res.doc_info.content_info.content_info;
+  const content = (contentWrap && contentWrap.content) || '';
+  let contentEmpty = true;
+  if (typeof content === 'string') {
+    const trimmed = content.trim();
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        contentEmpty = Array.isArray(parsed) ? parsed.length === 0 : false;
+      } catch (e) {
+        contentEmpty = trimmed === '';
+      }
+    }
+  } else if (Array.isArray(content)) {
+    contentEmpty = content.length === 0;
+  } else if (content != null) {
+    contentEmpty = false;
+  }
   return {
     docId: String(info.docid || docId),
     backendVersion: String((res.doc_ver && res.doc_ver.doc_ver) || (wrap && wrap.version) || ''),
@@ -578,7 +629,15 @@ async function fetchDoc(call, docId) {
     modifyTime: Number(info.modify_time) || 0,
     title: info.title || '',
     summary: info.summary || '',
-    content: (contentWrap && contentWrap.content) || ''
+    /* 只有响应里真的带 folder_id 才当"已知"; 老假数据/老接口没有该字段时为 null,
+       不能误当成"移出知识库"(空字符串) */
+    folderId: info.folder_id == null ? null : String(info.folder_id),
+    folderName: String(info.folder_name == null ? '' : info.folder_name),
+    status: info.status == null ? '' : info.status,
+    isDeleted: info.is_deleted === true || info.deleted === true ||
+      (typeof info.status === 'string' && /delete/i.test(info.status)),
+    contentEmpty: contentEmpty,
+    content: content
   };
 }
 
@@ -600,10 +659,13 @@ async function updateDoc(call, doc) {
     existing            {docId} 存在则 set_doc, 否则 add_doc
     kbId / folderId     可选, add_doc 的知识库归属
     path                可选, 本地相对路径(记进冲突防护记录, 供拉取侧 docId -> 文件名反解)
+    bodyUnchanged       可选, 本地正文 pushHash 与本次一致; 旧记录升级与
+                        「本地没改、远端改了」的跳过判定都靠它
     guard               可选, 冲突防护记录(生产用 push-records.js 注入):
-                          get(docId) -> {hash} | null
+                          get(docId) -> {hash,v} | null
                           put(docId, {hash, at, modifyTime})
                           drop(docId)
+                          recordConflict({docId, reason, at, path, title}) 可选
                           nextConflictTitle(sourceDocId, baseTitle) -> string
                         不传 = 不做冲突判断(旧行为, 只为兼容既有调用与单测)
   返回 { mode: 'add'|'set'|'conflict', noteId, ... }
@@ -620,10 +682,10 @@ async function readBackRecord(call, noteId, localContent) {
   const at = new Date().toISOString();
   try {
     const rb = await fetchDoc(call, noteId);
-    return { hash: canonicalDocHash(rb.content), modifyTime: rb.modifyTime, at: at, verified: true };
+    return { hash: canonicalDocHash(rb.content), v: DOC_HASH_VERSION, modifyTime: rb.modifyTime, at: at, verified: true };
   } catch (e) {
     /* 读回失败不推翻已经成功的写入: 记本地指纹, 下次比对必然不一致 -> 走冲突分支(安全侧) */
-    return { hash: canonicalDocHash(localContent), modifyTime: 0, at: at, verified: false };
+    return { hash: canonicalDocHash(localContent), v: DOC_HASH_VERSION, modifyTime: 0, at: at, verified: false };
   }
 }
 
@@ -642,6 +704,8 @@ async function pushNote(opts) {
   });
   const now = Date.now();
   const guard = o.guard || null;
+  /* 上轮遗留的未解析双链欠账: 即使本轮都已解析, 也必须重推一次把 chip 写进远端 */
+  const unresolvedDebt = !!o.unresolvedDebt;
   const base = {
     title: String(o.title || ''),
     content: content,
@@ -657,6 +721,7 @@ async function pushNote(opts) {
     try { await guard.put(noteId, payload); return ''; } catch (e) { return String((e && e.message) || e); }
   };
 
+  let remoteDeleted = false;
   if (o.existing && o.existing.docId) {
     const existingId = String(o.existing.docId);
     /* set_doc 整篇覆盖: 先读最新版拿 doc_ver 与创建时间, 正文按本地重写 */
@@ -670,18 +735,135 @@ async function pushNote(opts) {
         if (!guard) throw e;
         fetchErr = e;
       } else {
+        remoteDeleted = true;
         try { if (guard && typeof guard.drop === 'function') await guard.drop(existingId); } catch (x) { /* 旧记录清不掉不影响重建 */ }
       }
     }
 
+    /* 4L: 笔记还在, 但已经被移出知识库(folder_id 为空)或正文为空。
+       这是"移出库没真删"的签名, 不能当冲突另存副本: 复用原 docId 重新入库,
+       正文变了(或远端为空)才 set_doc, 其它情况只挂库。 */
+    if (remote && remote.folderId !== null && (remote.folderId === '' || remote.contentEmpty)) {
+      const reason = remote.contentEmpty ? 'empty_remote' : 'kb_removed';
+      let attachRes = { ok: true, code: 0, msg: '' };
+      if (typeof o.attach === 'function') {
+        try { attachRes = (await o.attach(remote.docId)) || { ok: true, code: 0, msg: '' }; }
+        catch (e) { attachRes = { ok: false, code: 'EXCEPTION', msg: String((e && e.message) || e) }; }
+      }
+      if (attachRes && attachRes.ok === false) {
+        return {
+          mode: 'attach_failed',
+          reason: reason,
+          reasonText: conflictReasonText(reason),
+          noteId: remote.docId,
+          attach: attachRes,
+          content: content,
+          citedDocIds: citedDocIds,
+          unresolved: unresolved,
+          record: null,
+          recordError: ''
+        };
+      }
+      let rec = null;
+      if (guard) { try { rec = await guard.get(remote.docId); } catch (e) { rec = null; } }
+      const remoteHash = canonicalDocHash(remote.content);
+      const needSet = remote.contentEmpty || !o.bodyUnchanged;
+      let outRec = rec;
+      let recordError = '';
+      if (needSet) {
+        const saved = await updateDoc(o.call, Object.assign({}, base, {
+          docId: remote.docId,
+          createTime: remote.createTime || now,
+          modifyTime: now,
+          backendVersion: remote.backendVersion,
+          summary: remote.summary
+        }));
+        outRec = await readBackRecord(o.call, saved.noteId, content);
+        recordError = await rememberRecord(saved.noteId, outRec);
+      } else if (guard && (!rec || (Number(rec.v) || 1) < DOC_HASH_VERSION)) {
+        outRec = {
+          hash: remoteHash, v: DOC_HASH_VERSION,
+          modifyTime: remote.modifyTime, at: new Date().toISOString(), path: String(o.path || '')
+        };
+        try { await guard.put(remote.docId, outRec); } catch (e) { recordError = String((e && e.message) || e); }
+      }
+      if (guard && typeof guard.recordConflict === 'function') {
+        try {
+          await guard.recordConflict({
+            docId: remote.docId,
+            conflictDocId: '',
+            reason: reason,
+            reasonText: conflictReasonText(reason),
+            at: new Date().toISOString(),
+            path: String(o.path || ''),
+            title: base.title
+          });
+        } catch (e) { /* 留痕失败不拦入库/重写 */ }
+      }
+      return {
+        mode: needSet ? 'rewritten' : 'reattached',
+        reason: reason,
+        reasonText: conflictReasonText(reason),
+        noteId: remote.docId,
+        attached: true,
+        content: content,
+        citedDocIds: citedDocIds,
+        unresolved: unresolved,
+        record: outRec,
+        recordError: recordError
+      };
+    }
+
     if (guard) {
       let reason = '';
+      let rec = null;
+      let remoteHash = '';
       if (fetchErr) reason = 'fetch_failed';
       else if (remote) {
-        let rec = null;
         try { rec = await guard.get(remote.docId); } catch (e) { rec = null; }   /* 记录读失败 = 无记录 */
+        remoteHash = canonicalDocHash(remote.content);
         if (!rec) reason = 'no_record';
-        else if (String(rec.hash) !== canonicalDocHash(remote.content)) reason = 'remote_changed';
+        else if ((Number(rec.v) || 1) < DOC_HASH_VERSION && o.bodyUnchanged && !unresolved.length && !unresolvedDebt) {
+          /* 旧记录(v1)的 hash 含节点 id, 换算法后必然对不上。本地正文没变时
+             不存在要推的改动, 直接把远端当前语义指纹收养为新基线: 不写远端、
+             不新建笔记, 只升级记录, 避免升级后第一轮把全部旧笔记误判成冲突。 */
+          const adopted = {
+            hash: remoteHash,
+            v: DOC_HASH_VERSION,
+            modifyTime: remote.modifyTime,
+            at: new Date().toISOString(),
+            path: String(o.path || '')
+          };
+          let adoptedError = '';
+          try { await guard.put(remote.docId, adopted); } catch (e) { adoptedError = String((e && e.message) || e); }
+          console.log('[ima-push] 4L: 旧推送记录升级为 v2 语义指纹（本地正文未变）: ' + String(o.path || remote.docId));
+          return {
+            mode: 'adopted',
+            reason: 'legacy_adopted',
+            noteId: remote.docId,
+            content: content,
+            citedDocIds: citedDocIds,
+            unresolved: unresolved,
+            record: adopted,
+            recordError: adoptedError
+          };
+        } else if (o.bodyUnchanged && !unresolved.length && !unresolvedDebt && String(rec.hash) !== remoteHash) {
+          /* 本地没改、远端变了: 4L 的真冲突判据只认「本地也改过」。
+             这里既不覆盖远端, 也不另存冲突副本(那只会复制一份旧内容),
+             留给拉取/人工处理, 返回 skipped 让调用方如实计数。 */
+          console.log('[ima-push] 4L: 本地正文未变但远端已改, 跳过覆盖: ' + String(o.path || remote.docId));
+          return {
+            mode: 'skipped',
+            reason: 'remote_changed',
+            reasonText: conflictReasonText('remote_changed'),
+            noteId: remote.docId,
+            content: content,
+            citedDocIds: citedDocIds,
+            unresolved: unresolved,
+            record: null,
+            recordError: ''
+          };
+        } else if (String(rec.hash) !== remoteHash) reason = 'remote_changed';
       }
       if (reason) {
         /* 冲突: 原笔记一个字不动, 本地内容另存一篇【冲突笔记】 */
@@ -696,13 +878,31 @@ async function pushNote(opts) {
           summary: ''
         }));
         const rec = await readBackRecord(o.call, made.noteId, content);
+        const reasonText = conflictReasonText(reason);
+        /* 冲突原因必须可追溯: 内存记录之外再落一条最近冲突清单(push-records.json) */
+        if (typeof guard.recordConflict === 'function') {
+          try {
+            await guard.recordConflict({
+              docId: existingId,
+              conflictDocId: made.noteId,
+              reason: reason,
+              reasonText: reasonText,
+              at: new Date().toISOString(),
+              path: String(o.path || ''),
+              title: ctitle
+            });
+          } catch (e) { /* 留痕失败不拦冲突副本落库 */ }
+        }
         return {
           mode: 'conflict',
           reason: reason,
+          reasonText: reasonText,
           error: fetchErr ? String((fetchErr && fetchErr.message) || fetchErr) : '',
           noteId: made.noteId,
           originalNoteId: existingId,
           title: ctitle,
+          path: String(o.path || ''),
+          name: String(o.title || ''),
           backendVersion: made.backendVersion,
           content: content,
           citedDocIds: citedDocIds,
@@ -742,8 +942,24 @@ async function pushNote(opts) {
     summary: ''
   }));
   const rec = await readBackRecord(o.call, made.noteId, content);
+  const addReason = remoteDeleted ? 'deleted_remote' : '';
+  if (addReason && guard && typeof guard.recordConflict === 'function') {
+    try {
+      await guard.recordConflict({
+        docId: String(o.existing && o.existing.docId ? o.existing.docId : ''),
+        conflictDocId: made.noteId,
+        reason: addReason,
+        reasonText: conflictReasonText(addReason),
+        at: new Date().toISOString(),
+        path: String(o.path || ''),
+        title: base.title
+      });
+    } catch (e) { /* 留痕失败不拦重建 */ }
+  }
   return {
     mode: 'add',
+    reason: addReason,
+    reasonText: addReason ? conflictReasonText(addReason) : '',
     noteId: made.noteId,
     backendVersion: made.backendVersion,
     content: content,
@@ -772,5 +988,8 @@ module.exports = {
   updateDoc: updateDoc,
   stableStringify: stableStringify,
   canonicalDocHash: canonicalDocHash,
+  stripVolatileFields: stripVolatileFields,
+  DOC_HASH_VERSION: DOC_HASH_VERSION,
+  conflictReasonText: conflictReasonText,
   pushNote: pushNote
 };

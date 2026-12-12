@@ -1374,6 +1374,28 @@ class ImaPushPlugin extends Plugin {
     this._kbRuleResolution = resolution;
     /* 即使 id 没变, 解析错误也可能变化; 缓存必须重建才能把错误带到 pushTargets */
     this._pushTargets = null;
+    /* 4L: 4I 只归一了规则, 旧 fileState 仍可能带着 OpenAPI 的 ima_kb_ id。
+       被当前 push 规则覆盖的条在这里一次性改写成当前通道 id, 并标记待重挂;
+       只碰旧前缀, 不动规则之外的文件, 日志只打一次。 */
+    let migrated = 0;
+    if (!this._kbFileStatesMigrated) {
+      this._kbFileStatesMigrated = true;
+      const states = this.settings.fileStates || {};
+      for (const p of Object.keys(states)) {
+        const st = states[p];
+        if (!st || typeof st.kbId !== 'string' || st.kbId.indexOf('ima_kb_') !== 0) continue;
+        const target = this.resolvePushKb(p);
+        if (!target || !target.kbId || String(target.kbId) === String(st.kbId)) continue;
+        st.kbId = String(target.kbId);
+        st.kbAttached = false;
+        delete st.kbAttachError;
+        migrated++;
+      }
+      if (migrated) {
+        changed = true;
+        console.log('[ima-push] 4L: 已将 ' + migrated + ' 条 fileState 的旧知识库 id 归一为当前通道 id, 下次推送只重挂库、不重写正文');
+      }
+    }
     if (changed && o.persist !== false) {
       await this.saveSettings();
     }
@@ -1427,7 +1449,7 @@ class ImaPushPlugin extends Plugin {
      opts.compare : 执行服务端存在性校验(远端已删→自动重传); 逐行调用保持原行为不比对 */
   async runPush(rules, batch, deferFinish, opts) {
     const o = Object.assign({ force: false, full: false, compare: false }, opts || {});
-    const stats = { total: 0, created: 0, renamed: 0, skipped: 0, failed: 0, conflict: 0, unresolved: [] };
+    const stats = { total: 0, created: 0, renamed: 0, skipped: 0, failed: 0, conflict: 0, unresolved: [], conflicts: [], repairs: [] };
     const errors = [];
     /* 4I: 每轮重新取当前通道的知识库列表, 不沿用上一轮/设置页的缓存 */
     this._kbRoutingReady = false;
@@ -1517,8 +1539,14 @@ class ImaPushPlugin extends Plugin {
       await this.processPushFiles(ordered, f => o.force || forceSet.has(f.path), stats, errors, preHashes);
       /* 4J: 未解析双链必须让用户看见; 整轮合并成一条 Notice, 不按目标/文件刷屏 */
       if (stats.unresolved.length) new Notice(this.unresolvedNoticeText(stats.unresolved), 10000);
+      /* 4L: 冲突原因逐篇留痕, 不只给一个总数 */
+      if (stats.conflicts.length) new Notice(this.conflictNoticeText(stats.conflicts), 12000);
+      if (stats.repairs.length) new Notice(this.repairNoticeText(stats.repairs), 12000);
 
       this.settings.lastPushAt = Date.now();
+      const conflictErrors = stats.conflicts.map((c) => this.conflictErrorLine(c));
+      const repairErrors = stats.repairs.map((c) => this.conflictErrorLine(c));
+      const allErrors = errors.concat(conflictErrors, repairErrors);
       if (o.full) {
         /* 失败清单落盘: 只在控制台打印的话事后无从追查, 这里持久化最近 20 条(已脱敏) */
         this.settings.lastPushResult = {
@@ -1530,19 +1558,23 @@ class ImaPushPlugin extends Plugin {
           conflict: stats.conflict,
           failed: stats.failed,
           unresolved: stats.unresolved.slice(0, 20),
-          errors: errors.slice(0, 20).map(redactText)
+          conflicts: stats.conflicts.slice(0, 20),
+          repairs: stats.repairs.slice(0, 20),
+          errors: allErrors.slice(0, 20).map(redactText)
         };
       }
       /* 落盘失败不应把"文件都已传完"的一轮报成异常中断: 记录后继续收尾 */
       try { await this.saveSettings(); } catch (e) { console.error('[ima-push] 推送结果落盘失败', e); }
-      await this.recordRun('push', stats, errors, batch);
+      await this.recordRun('push', stats, allErrors, batch);
 
       const msg = o.full
         ? '完成：新增 ' + stats.created + ' / 换名 ' + stats.renamed + ' / 跳过 ' + stats.skipped + ' / 失败 ' + stats.failed +
           (stats.conflict ? '（其中冲突另存 ' + stats.conflict + ' 篇，原笔记未动）' : '') +
+          (stats.repairs.length ? ' / 自愈 ' + stats.repairs.length + ' 篇' : '') +
           (stats.unresolved.length ? ' / 双链未解析 ' + stats.unresolved.length + ' 篇' : '')
         : '同步完成（上传）：新增 ' + stats.created + ' / 跳过 ' + stats.skipped + ' / 失败 ' + stats.failed +
           (stats.conflict ? ' / 冲突另存 ' + stats.conflict : '') +
+          (stats.repairs.length ? ' / 自愈 ' + stats.repairs.length : '') +
           (stats.unresolved.length ? ' / 双链未解析 ' + stats.unresolved.length + ' 篇' : '');
       if (!deferFinish) this.panel.finish(msg, errors.length > 0);
       if (o.full) {
@@ -1553,7 +1585,10 @@ class ImaPushPlugin extends Plugin {
       if (!deferFinish) this.panel.finish('推送异常中断：' + safeErrMsg(e), true);
       if (o.full) console.error('[ima-push]', e);
       errors.push('异常中断 — ' + safeErrMsg(e));
-      await this.recordRun('push', stats, errors, batch);
+      await this.recordRun('push', stats, errors.concat(
+        (stats.conflicts || []).map((c) => this.conflictErrorLine(c)),
+        (stats.repairs || []).map((c) => this.conflictErrorLine(c))
+      ), batch);
     } finally {
       this._pushTargets = null;   /* INFO-1: 一轮结束释放缓存, 下轮重新读取最新规则 */
       this._pushFiles = null; /* 推送侧双链目标文件列表同理: 文件增删/改名后下轮重扫 */
@@ -1582,9 +1617,33 @@ class ImaPushPlugin extends Plugin {
             targets: r.unresolved.slice()
           });
         }
+        /* 4L: 移出知识库/远端空正文/远端已删这类"自愈"动作也要逐篇留痕 */
+        if (r.reason && ['kb_removed', 'empty_remote', 'deleted_remote'].indexOf(r.reason) >= 0) {
+          stats.repairs.push({
+            path: r.path || file.path,
+            name: r.name || file.name,
+            reason: r.reason,
+            reasonText: r.reasonText || notePush.conflictReasonText(r.reason),
+            message: r.result === 'failed' ? (r.error || '处理失败') : '已按原 docId 自愈，未另存副本',
+            noteId: r.noteId || '',
+            originalNoteId: r.originalNoteId || ''
+          });
+        }
         if (r.result === 'skipped') stats.skipped++;
         else if (r.result === 'created') stats.created++;
-        else if (r.result === 'conflict') { stats.conflict++; stats.created++; }
+        else if (r.result === 'conflict') {
+          stats.conflict++;
+          stats.created++;
+          stats.conflicts.push({
+            path: r.path || file.path,
+            name: r.name || file.name,
+            reason: r.reason || '',
+            reasonText: r.reasonText || notePush.conflictReasonText(r.reason),
+            message: '原笔记未动，本地内容另存为《' + (r.conflictTitle || '') + '》(' + (r.noteId || '') + ')',
+            noteId: r.noteId || '',
+            originalNoteId: r.originalNoteId || ''
+          });
+        }
         else if (r.result === 'renamed') stats.renamed++;
         else if (r.result === 'failed') {
           stats.failed++;
@@ -2198,6 +2257,12 @@ class ImaPushPlugin extends Plugin {
 
   /* 笔记 id -> 知识库条目(add_knowledge)。note 先由 add_doc 落成笔记, 再挂库。
      4I: 返回 {ok, code, msg}; 调用方必须检查, 不能把「已建孤儿笔记」报成上传成功。 */
+  kbDisplayName(kbId) {
+    const hit = ((this._kbRouteState && this._kbRouteState.list) || [])
+      .find((k) => String(k.id) === String(kbId));
+    return (hit && hit.name) || String(kbId);
+  }
+
   async attachNoteToKb(noteId, kbId) {
     if (!noteId || !kbId) return { ok: false, code: 'BAD_ARGS', msg: '缺少笔记 id 或知识库 id' };
     if (this.authRoute() !== 'session')
@@ -2306,6 +2371,29 @@ class ImaPushPlugin extends Plugin {
     return '知识库同步：' + parts.join('；');
   }
 
+  /* 4L: 冲突原因逐篇可读; 每条一行, 不折成总数 */
+  conflictNoticeText(list) {
+    const lines = (list || []).map((c) =>
+      (c.name || c.path || '未命名') + ' — 冲突原因（' + (c.reasonText || '未知') + '）');
+    return '知识库同步：检测到 ' + lines.length + ' 篇冲突，原笔记未动，本地内容已另存为【冲突笔记】：\n' +
+      lines.join('\n');
+  }
+
+  repairNoticeText(list) {
+    const lines = (list || []).map((c) =>
+      (c.name || c.path || '未命名') + ' — 冲突原因（' + (c.reasonText || '未知') + '）');
+    return '知识库同步：已自动修复 ' + lines.length + ' 篇（未另存副本）：\n' + lines.join('\n');
+  }
+
+  /* lastPushResult.errors / runHistory.errors 仍是字符串数组(兼容旧读路径),
+     但逐条带上 path/name/reason/message, 不再只有冲突总数 */
+  conflictErrorLine(c) {
+    return (c.path || c.name || '未命名') + ' — 冲突原因（' + (c.reasonText || '未知') + '）' +
+      '; name=' + (c.name || '') +
+      '; reason=' + (c.reason || '') +
+      '; message=' + (c.message || '');
+  }
+
   /* 本地路径 -> ima 笔记编号: 推送记录优先, 其次拉取索引, 最后读 frontmatter */
   async noteIdForPath(path) {
     const st = this.settings.fileStates[path];
@@ -2359,6 +2447,9 @@ class ImaPushPlugin extends Plugin {
         existing: existingId ? { docId: existingId } : null,
         kbId: kbId || undefined,
         path: file.path,
+        bodyUnchanged: !!(st && st.pushHash === hash),
+        unresolvedDebt: !!(st && Array.isArray(st.unresolved) && st.unresolved.length),
+        attach: (noteId) => this.attachNoteToKb(noteId, kbId),
         guard: this.pushGuard()
       });
     } catch (e) {
@@ -2370,12 +2461,43 @@ class ImaPushPlugin extends Plugin {
       console.warn('[ima-push] 双链未解析(ima 侧无对应笔记, 保留为纯文本):', r.unresolved);
     if (r.mode === 'conflict')
       console.warn('[ima-push] 冲突: ima 侧改过《' + title + '》, 原笔记 ' + r.originalNoteId +
-        ' 一字未动, 本地内容另存为《' + r.title + '》(' + r.noteId + '); 原因 ' + r.reason +
+        ' 一字未动, 本地内容另存为《' + r.title + '》(' + r.noteId + '); 原因 ' +
+        (r.reasonText || r.reason) +
         (r.error ? ' — ' + r.error : ''));
+    if (r.mode === 'skipped')
+      console.warn('[ima-push] 4L: 本地正文未变、远端已改, 已跳过覆盖: ' + file.path +
+        '（' + (r.reasonText || r.reason || '') + '）');
     if (r.recordError)
       console.warn('[ima-push] 冲突防护记录写入失败, 下次推送会按冲突处理:', r.recordError);
     if (st && st.mediaId && !existingId)
       console.warn('[ima-push] ' + file.path + ' 此前以 md 导入, 改为笔记后会新增一条同名笔记, 旧条目需手动删除');
+
+    /* 4L: 重新入库失败: 保留 noteId, 记为未挂库, 下次重试 */
+    if (r.mode === 'attach_failed') {
+      const kbName = this.kbDisplayName(kbId);
+      const error = '笔记已存在但未挂入库（知识库「' + kbName + '」：' +
+        ((r.attach && (r.attach.msg || r.attach.code)) || 'attach failed') + '）';
+      const failedState = {
+        pushHash: hash,
+        kbId: kbId,
+        uploadedName: title + '.md',
+        mediaId: st && st.mediaId ? st.mediaId : '',
+        noteId: r.noteId,
+        kbAttached: false,
+        kbAttachError: error,
+        syncedAt: Date.now()
+      };
+      if (r.unresolved.length) failedState.unresolved = r.unresolved.slice();
+      this.settings.fileStates[file.path] = failedState;
+      if (this._noteIndex) this._noteIndex.set(r.noteId, { title: title, path: file.path });
+      if (saveNow) await this.saveSettings();
+      console.warn('[ima-push] ' + file.path + ': ' + error);
+      new Notice('知识库同步：' + error, 10000);
+      return {
+        result: 'failed', name: title, noteId: r.noteId, error: error, notified: true,
+        reason: r.reason || '', reasonText: r.reasonText || '', unresolved: r.unresolved
+      };
+    }
 
     /* 新建的笔记默认在 IMA 笔记空间; 选了目标库就挂进去。
        4I: 挂库失败必须如实计失败, 但保留 noteId, 下次不会重复建孤儿。
@@ -2383,14 +2505,13 @@ class ImaPushPlugin extends Plugin {
        旧通道 fileState 的 kbId 与当前归一后 kbId 不一致时, 即使已有 noteId 也要重挂。 */
     const oldKbId = st && st.kbId ? String(st.kbId) : '';
     const kbRouteChanged = !!oldKbId && oldKbId !== String(kbId);
-    const needAttach = !!kbId && (r.mode === 'add' || r.mode === 'conflict'
+    const alreadyAttached = !!r.attached;
+    const needAttach = !!kbId && !alreadyAttached && (r.mode === 'add' || r.mode === 'conflict'
       || !!(st && st.kbAttached === false) || kbRouteChanged);
     if (needAttach) {
       const attach = await this.attachNoteToKb(r.noteId, kbId);
       if (!attach.ok) {
-        const kbLabel = ((this._kbRouteState && this._kbRouteState.list) || [])
-          .find((k) => String(k.id) === String(kbId));
-        const kbName = (kbLabel && kbLabel.name) || String(kbId);
+        const kbName = this.kbDisplayName(kbId);
         const error = '笔记已建但未挂入库（知识库「' + kbName + '」：' +
           (attach.msg || ('code ' + attach.code)) + '）';
         const failedState = {
@@ -2426,7 +2547,7 @@ class ImaPushPlugin extends Plugin {
       noteId: r.noteId,
       /* 旧记录没有 kbAttached 标记时保持未知, 不把「没验证过」写成已挂库;
          新建/冲突另存/上次失败重试成功才明确写 true */
-      kbAttached: needAttach ? true : (st && st.kbAttached),
+      kbAttached: (alreadyAttached || needAttach) ? true : (st && st.kbAttached),
       syncedAt: Date.now()
     };
     /* 4J: 未解析双链是"欠账", 下次同步据此强制重推补引用; 解析干净时清掉 */
@@ -2434,7 +2555,20 @@ class ImaPushPlugin extends Plugin {
     this.settings.fileStates[file.path] = nextState;
     if (this._noteIndex) this._noteIndex.set(r.noteId, { title: title, path: file.path });
     if (saveNow) await this.saveSettings();
-    return { result: r.mode === 'conflict' ? 'conflict' : 'created', name: title, unresolved: r.unresolved };
+    const result = r.mode === 'conflict'
+      ? 'conflict'
+      : ((r.mode === 'adopted' || r.mode === 'skipped' || r.mode === 'reattached') ? 'skipped' : 'created');
+    return {
+      result: result,
+      name: file.basename || file.name,
+      path: file.path,
+      noteId: r.noteId,
+      originalNoteId: r.originalNoteId || '',
+      conflictTitle: r.title || '',
+      reason: r.reason || '',
+      reasonText: r.reasonText || '',
+      unresolved: r.unresolved
+    };
   }
 
   /* saveNow=false 时由批量调用方(processPushFiles)按检查点统一落盘;
@@ -2504,6 +2638,40 @@ class ImaPushPlugin extends Plugin {
     if (!force && !hasUnresolved && !needsSessionNoteId && st &&
         st.pushHash === h && st.kbId === kbId && st.kbAttached !== false)
       return { result: 'skipped' };
+
+    /* 4L: 正文没变, 只是 kbId 归一/挂库失败/路由重挂这类元数据变化 —— 只重挂库。
+       4B 冲突判断只对「正文真的改过」有意义; 这里不读 set_doc、不建冲突副本。 */
+    if (info.media_type === MEDIA_TYPE_MD && st && st.noteId && st.pushHash === h &&
+        !hasUnresolved && (String(st.kbId || '') !== String(kbId) || st.kbAttached === false)) {
+      /* 4L: 先看一眼远端。已删除/被移出知识库/正文为空都不算"元数据变化",
+         交给 pushNote 走重建/重新入库/重写分支, 不能被这里的 attach-only 拦掉。 */
+      let remoteNow = null;
+      try { remoteNow = await notePush.fetchDoc((a, p) => this.imaCgi(a, p), String(st.noteId)); }
+      catch (e) { remoteNow = null; }
+      if (remoteNow && !remoteNow.isDeleted && remoteNow.folderId && !remoteNow.contentEmpty) {
+        const attach = await this.attachNoteToKb(String(st.noteId), kbId);
+        if (!attach.ok) {
+          const error = '笔记已存在但未挂入库（知识库「' + this.kbDisplayName(kbId) + '」：' +
+            (attach.msg || ('code ' + attach.code)) + '）';
+          st.kbId = kbId;
+          st.kbAttached = false;
+          st.kbAttachError = error;
+          st.syncedAt = Date.now();
+          if (saveNow) await this.saveSettings();
+          console.warn('[ima-push] ' + file.path + ': ' + error);
+          new Notice('知识库同步：' + error, 10000);
+          return { result: 'failed', name: file.name, error: error, notified: true, unresolved: [] };
+        }
+        st.kbId = kbId;
+        st.kbAttached = true;
+        delete st.kbAttachError;
+        st.syncedAt = Date.now();
+        if (this._noteIndex) this._noteIndex.set(String(st.noteId), { title: file.basename, path: file.path });
+        if (saveNow) await this.saveSettings();
+        console.log('[ima-push] 4L: 正文未变, 只重挂库: ' + file.path + ' -> ' + kbId);
+        return { result: 'skipped', name: file.name, attached: true, unresolved: [] };
+      }
+    }
 
     /* 分流: 会话模式一律走内部笔记接口(add_doc/set_doc)，普通笔记也落成 fmt2 纯文本；
        OpenAPI 模式保留 import_doc 老路径，含 [[双链]] 时只能退化成纯文本。 */
@@ -2609,6 +2777,17 @@ class ImaPushPlugin extends Plugin {
         this.panel.finish('上传失败：' + msg, true);
         /* 挂库失败已在 pushNoteViaSession 里弹过带库名的 Notice, 避免同一失败弹两次 */
         if (!r.notified) new Notice('知识库同步：' + msg, 8000);
+      }
+      else if (r.result === 'conflict') {
+        /* 4L: 单篇推送也要把冲突原因写清楚, 不能只留一句"已上传" */
+        const line = (r.name || file.name) + ' — 冲突原因（' + (r.reasonText || notePush.conflictReasonText(r.reason)) + '）';
+        new Notice('知识库同步：' + line + '，原笔记未动，本地内容已另存为【冲突笔记】', 10000);
+        this.panel.finish('检测到冲突：' + line, true);
+      }
+      else if (r.reason && ['kb_removed', 'empty_remote', 'deleted_remote'].indexOf(r.reason) >= 0) {
+        const line = (r.name || file.name) + ' — 冲突原因（' + (r.reasonText || notePush.conflictReasonText(r.reason)) + '）';
+        new Notice('知识库同步：' + line, 10000);
+        this.panel.finish(line, false);
       }
       else this.panel.finish('已上传为「' + r.name + '」', false);
     } catch (err) {
