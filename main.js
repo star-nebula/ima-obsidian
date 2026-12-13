@@ -1629,6 +1629,14 @@ class ImaPushPlugin extends Plugin {
           errors.push(line);
           new Notice('知识库同步：' + line, 10000);
         }
+        /* 32b: 本地没改、仅远端被外部(第三方插件)改动 —— 保持 skipped 不改判据, 但要让用户
+           看得见并进 errors, 不再只在 pushNoteViaSession 里 console.warn 静默。
+           skipped 计数由下方既有 `else if (r.result === 'skipped')` 统计, 这里不重复计数、不新增笔记。 */
+        if (!deletedSkip && r.result === 'skipped' && r.reason === 'remote_changed') {
+          const line = '《' + file.name + '》远端已被外部改动，已跳过';
+          errors.push(line);
+          new Notice('知识库同步：' + line, 10000);
+        }
         /* 4L: 移出知识库/远端空正文这类"自愈"动作也要逐篇留痕 */
         if (!deletedSkip && r.reason && ['kb_removed', 'empty_remote'].indexOf(r.reason) >= 0) {
           stats.repairs.push({
@@ -2869,6 +2877,12 @@ class ImaPushPlugin extends Plugin {
         new Notice(this.unresolvedNoticeText([{ name: r.name || file.basename, targets: r.unresolved }]), 10000);
       if (r.result === 'skipped' && r.reason === 'deleted_remote') {
         const line = '《' + file.name + '》在 ima 侧已彻底删除，已跳过重建；要重建请点 Force re-push';
+        new Notice('知识库同步：' + line, 10000);
+        this.panel.finish(line, false);
+      }
+      else if (r.result === 'skipped' && r.reason === 'remote_changed') {
+        /* 32b: 单篇推送也如实显示「远端已被外部改动，已跳过」, 不能误显示成「内容没变」 */
+        const line = '《' + file.name + '》远端已被外部改动，已跳过';
         new Notice('知识库同步：' + line, 10000);
         this.panel.finish(line, false);
       }

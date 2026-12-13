@@ -590,3 +590,84 @@ test('4M-3 已在库 + 正文已变 + attach 500100: 单篇推送 Notice 文案�
   assert.strictEqual(mock.calls.filter((c) => c.action === 'add_doc').length, 0, '不得新建');
   assert.ok(notices.some((n) => n.includes('已在库，已更新正文')), '单篇推送应提示已在库已更新正文');
 });
+
+/* 32b: 本地没改、仅远端被外部(第三方插件)改动 —— 保持 skipped 不覆盖, 但 Notice + errors 必须可见.
+   走真实 pushFile → note-push 链路: 本地 hash 与 fileState 一致(bodyUnchanged=true), 远端指纹被外部改动,
+   guard 里留着旧的 v2 记录 → note-push 返回 mode:'skipped' reason:'remote_changed'。
+   此处用 force 绕过 main「本地 hash 未变直接 skipped」的前置短路, 才能走到远端比对分支。 */
+test('32b-1 本地未变远端被外部改: runPush 进 errors+Notice, 不覆盖/不新建', async () => {
+  const f = makeFile('samples/T-远端改.md', '正文');
+  const p = makePlugin({
+    settings: {
+      dirMappings: [pushRule('samples', '7537096579374155', 'test')],
+      fileStates: {
+        'samples/T-远端改.md': {
+          pushHash: hashBody('正文'), kbId: '7537096579374155', kbAttached: true,
+          noteId: '7537000000000010', uploadedName: 'T-远端改.md'
+        }
+      }
+    },
+    vault: makeVault([f])
+  });
+  p.listSessionKbs = async () => [{ id: '7537096579374155', name: 'test' }];
+  const mock = makeSessionMock({
+    getDoc: () => ({
+      code: 0,
+      doc_ver: { doc_ver: 'v2' },
+      doc_info: {
+        basic_info: { basic_info: { docid: '7537000000000010', title: 'T-远端改', folder_id: '7537096579374155', folder_name: 'test', modify_time: NOW } },
+        content_info: { content_info: { content: JSON.stringify(notePush.markdownToFmt2('远端被第三方改过')) } }
+      }
+    })
+  });
+  wireSession(p, mock);
+  /* guard 旧记录 hash 与当前远端指纹必然不同 → note-push 判为 remote_changed(不覆盖、不另存) */
+  p.pushGuard = () => ({
+    get: async () => ({ hash: 'stale-v2-hash', v: 2, modifyTime: 0, at: '' }),
+    put: async () => {}, drop: async () => {}, nextConflictTitle: async () => '冲突'
+  });
+  p.isNoteInKb = async () => true;
+  clearNotices();
+
+  await p.runPush(p.settings.dirMappings, 'b32b-1', true, { full: true, force: true });
+
+  const pr = p.settings.lastPushResult;
+  assert.ok(pr.errors.some((e) => e.includes('远端已被外部改动，已跳过')), 'lastPushResult.errors 必须含远端改动跳过文案');
+  assert.ok(pr.errors.some((e) => e.includes('T-远端改.md')), 'errors 必须指名该篇文件');
+  assert.ok(notices.some((n) => n.includes('《T-远端改.md》远端已被外部改动，已跳过')), 'Notice 必须可见该文案');
+  assert.strictEqual(pr.conflict, 0, '不得计为冲突');
+  assert.strictEqual(pr.created, 0, '不得计为新建');
+  assert.strictEqual(pr.skipped, 1, '应记跳过 1 篇, 不重复计数');
+  assert.strictEqual(mock.calls.filter((c) => c.action === 'set_doc').length, 0, '不得 set_doc 覆盖原笔记');
+  assert.strictEqual(mock.calls.filter((c) => c.action === 'add_doc').length, 0, '不得新建笔记');
+  assert.strictEqual(p.settings.fileStates[f.path].noteId, '7537000000000010', '原笔记 noteId 不变');
+  assert.strictEqual(f.content, '正文', '本地文件未被改写');
+});
+
+/* 32b: 单篇推送入口同样要如实显示「远端已被外部改动，已跳过」, 不能落到通用「内容没变」分支 */
+test('32b-2 单篇推送 remote_changed: 显示远端改动跳过, 不误报内容没变', async () => {
+  const f = makeFile('samples/U-远端改.md', '正文');
+  const p = makePlugin({
+    settings: {
+      dirMappings: [pushRule('samples', '7537096579374155', 'test')],
+      fileStates: {}
+    },
+    vault: makeVault([f]),
+    activeFile: f
+  });
+  p.listSessionKbs = async () => [{ id: '7537096579374155', name: 'test' }];
+  p.pushFile = async () => ({
+    result: 'skipped', reason: 'remote_changed',
+    reasonText: notePush.conflictReasonText('remote_changed'),
+    name: f.name, unresolved: []
+  });
+  clearNotices();
+
+  await p.pushCurrent();
+
+  assert.ok(notices.some((n) => n.includes('《U-远端改.md》远端已被外部改动，已跳过')), '单篇 Notice 必须是远端改动文案');
+  assert.ok(!notices.some((n) => n.includes('内容没变')), '不得误显示为「内容没变」');
+  const last = p.panel.messages[p.panel.messages.length - 1];
+  assert.ok(last && last.msg.includes('远端已被外部改动，已跳过'), '面板收尾文案应为远端改动跳过');
+  assert.strictEqual(last.failed, false, '跳过不是失败');
+});
