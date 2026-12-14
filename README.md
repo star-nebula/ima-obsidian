@@ -101,6 +101,8 @@ LICENSE          # MIT
 
 源码是多文件（`main.js` + 五个模块 + `tools/ima-login.js`），改完做三件事：
 
+- 项目原始需求书（六步验证大纲，源自 `E:\knowledge\Inbox\ima-obsidian.md`，内容一字未动）：[docs/ORIGIN-BRIEF.md](docs/ORIGIN-BRIEF.md)
+
 ```bash
 node --check main.js          # 语法自检
 node --test                   # 全量单测
